@@ -406,7 +406,7 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: HashMap<(usize, Site, u8, bool, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -537,7 +537,7 @@ struct LaneState {
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: HashMap<(usize, Site, u8, bool, bool, (u32, u32)), V>,
     strides: HashMap<(usize, Site, u8), V>,
     clane: Option<V>,
 }
@@ -1598,6 +1598,107 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_HW_BVH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tells the translator which AMD `IAmdExtD3DShaderIntrinsics` BVH-intersect
+/// opcode is enabled on the host device (`0x22` for `IntersectBvhNode`, `0`
+/// for disabled).
+pub fn set_host_hw_bvh(opcode: u8) {
+    HOST_HW_BVH.store(opcode, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `LEONIDA_HW_BVH=1` is set in the environment.
+pub fn hw_bvh_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_BVH").is_some_and(|v| v == "1"))
+}
+
+/// The active AMD hardware BVH intrinsic opcode (`0x22` or `0x16`), or `0` if
+/// hardware BVH is inactive.
+pub fn host_hw_bvh_opcode() -> u8 {
+    if hw_bvh_switch() {
+        HOST_HW_BVH.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// Whether hardware BVH ray-node intersection is currently active on this host.
+pub fn host_hw_bvh_active() -> bool {
+    host_hw_bvh_opcode() != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_hw_bvh`], for its thread only (`0` = off).
+    pub(super) static TEST_HW_BVH: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The AMD hardware BVH opcode to emit during this lowering (`0` = software).
+pub(super) fn host_hw_bvh() -> u8 {
+    #[cfg(test)]
+    if let Some(op) = TEST_HW_BVH.get() {
+        return op;
+    }
+    host_hw_bvh_opcode()
+}
+
+/// Diagnostics: `LEONIDA_HW_BVH_NODES=boxes|triangles` sends only that node
+/// kind to hardware and the rest to software (unset: both on hardware).
+pub(super) fn hw_bvh_nodes() -> u8 {
+    static NODES: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *NODES.get_or_init(|| match std::env::var("LEONIDA_HW_BVH_NODES").as_deref() {
+        Ok("boxes") => 1,
+        Ok("triangles") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the ray's inverse direction is clamped finite before hardware BVH
+/// (`LEONIDA_HW_BVH_FINITE=1`).
+pub(super) fn hw_bvh_finite() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_BVH_FINITE").is_some_and(|v| v == "1"))
+}
+
+/// Whether a hardware triangle hit of an odd vertex order flips sign to match
+/// the reference (`LEONIDA_HW_BVH_FACING=0` disables). On by default.
+pub(super) fn hw_bvh_facing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_BVH_FACING").is_none_or(|v| v != "0"))
+}
+
+/// Whether non-hit hardware triangle outputs are normalized to `(+inf, 1, 0, 0)`
+/// (`LEONIDA_HW_BVH_MISSES=0` disables). On by default.
+pub(super) fn hw_bvh_misses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_BVH_MISSES").is_none_or(|v| v != "0"))
+}
+
+/// Whether hardware triangle hits behind the ray origin become misses
+/// (`LEONIDA_HW_BVH_AHEAD=0` disables). On by default.
+pub(super) fn hw_bvh_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_BVH_AHEAD").is_none_or(|v| v != "0"))
+}
+
+/// Diagnostics: run the software triangle test beside hardware and count
+/// divergence buckets in `SLOT_FAULTS` past its pages (`LEONIDA_HW_BVH_CHECK=1`).
+pub(super) fn hw_bvh_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_BVH_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Hardware BVH variant flags packed into one byte for shader cache keying.
+pub fn hw_bvh_variant() -> u8 {
+    hw_bvh_nodes()
+        | u8::from(hw_bvh_finite()) << 2
+        | u8::from(hw_bvh_facing()) << 3
+        | u8::from(hw_bvh_check()) << 4
+        | u8::from(hw_bvh_ahead()) << 5
+        | u8::from(hw_bvh_misses()) << 6
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -2103,6 +2204,31 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 /// was left as the last instruction set it. Source: TaynanGT/Vice-Tay commit
 /// 3c83a33 (reported in Belobug/VIctory-Belobug-AMD#634), GPL-3.0.
 /// `LEONIDA_SCALAR_MINMAX_SCC=0` restores the old lowering.
+/// Where a program's constant table starts in its code: where its
+/// instructions end, unless a load at a fixed offset reads below that (then
+/// at `lowest`, the lowest offset any load or descriptor names). The
+/// program's constants follow its instructions, and a load at a computed
+/// offset reads them, not instruction bytes. A table from offset 0 holds
+/// those bytes as constants, and the driver reserves video memory for it in
+/// every thread (after desplmfao, Marvisak/VIctory#2143).
+fn code_table_start(p: &Program, addresses: &[&Address], lowest: u32) -> u32 {
+    let code_end = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.machine.offset + 4 * i.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    let fixed_below = addresses
+        .iter()
+        .any(|a| a.dynamic.is_none() && a.offset < code_end);
+    if fixed_below {
+        lowest
+    } else {
+        lowest.max(code_end & !3)
+    }
+}
+
 fn scalar_minmax_scc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_SCALAR_MINMAX_SCC").is_none_or(|v| v != "0"))
@@ -2637,22 +2763,26 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<&Address> = self
                     .x
                     .res
                     .scalar
                     .iter()
-                    .map(|s| s.1)
+                    .map(|s| &s.1)
                     .chain(self.x.res.descriptors.iter().flat_map(|d| {
                         d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(*address),
+                            Source::Built { address, .. } => Some(address),
                             _ => None,
                         })
                     }))
                     .filter(|a| a.param == CODE)
+                    .collect();
+                let lowest = addresses
+                    .iter()
                     .map(|a| a.offset & !3)
                     .min()
                     .ok_or("a code table")?;
+                let first = code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -4894,12 +5024,16 @@ impl<'a> Lower<'a> {
     fn f16_toward_zero(&mut self, f: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let h = self
-            .s
-            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-        let back = self
-            .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+        let (h, back) = if super::native_f16() {
+            let half = self.s.m.half();
+            let rounded = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let back = self.s.m.cast(c, Cast::FpExt, rounded, self.s.t.f32);
+            (self.half_bits(rounded), back)
+        } else {
+            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+            let back = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+            (h, back)
+        };
         let (fa, ba) = (self.unary(6, f), self.unary(6, back));
         // Ordered: never for NaN.
         let away = self.s.m.cmp(c, pred::OGT, ba, fa);
@@ -6135,7 +6269,7 @@ impl<'a> Lower<'a> {
         // One lane for all.
         if lanes.iter().all(|&l| l == lanes[0]) {
             let n = self.s.m.i32(lanes[0].into());
-            return self.s.op(
+            let r = self.s.op(
                 c,
                 "quadReadLaneAt.i32",
                 Attr::NoUnwind,
@@ -6143,6 +6277,7 @@ impl<'a> Lower<'a> {
                 122,
                 &[x, n],
             );
+            return self.quad_read_guarded(x, r, lanes);
         }
         // Else each lane's own, its neighbour across in x (1) or y (2), or
         // the diagonal one (3).
@@ -6176,7 +6311,49 @@ impl<'a> Lower<'a> {
                 }
             });
         }
-        r.unwrap_or(x)
+        let r = r.unwrap_or(x);
+        self.quad_read_guarded(x, r, lanes)
+    }
+
+    /// In divergent pixel control flow, returns `r` (the quad read of `x`) where
+    /// the lane it reads is active on the host, and this lane's own `x` otherwise
+    /// so inactive quad lanes do not poison derivatives (normals, mips, bloom).
+    fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
+        if !self.s.pixel || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir]) {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (zero, one, three, not3) = (
+            self.s.m.i32(0),
+            self.s.m.i32(1),
+            self.s.m.i32(3),
+            self.s.m.i32(!3),
+        );
+        let pattern = lanes
+            .iter()
+            .enumerate()
+            .fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, pick);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let (k31, k32) = (self.s.m.i32(31), self.s.m.i32(32));
+        let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+        let word = self.s.m.select(c, lower, lo, hi);
+        let bit = self.s.m.bin(c, Bin::And, src, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let ok = self.s.m.cmp(c, pred::NE, bit, zero);
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
@@ -8021,7 +8198,12 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        // A buffer's `getDimensions` gets its own heap handle rather than
+        // sharing the loads' or stores' handle: AMD's RDNA 4 compiler
+        // (`amdxc64.dll+0x861b9f`) dereferences null when one buffer handle
+        // feeds both `getDimensions` and a load or store. Ported from
+        // VIctory-7900XTX 07357bc94.
+        let h = self.handle_for(site, &src, false, image.is_none(), props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -8761,9 +8943,20 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        self.handle_for(site, src, sampler, false, props)
+    }
+
+    fn handle_for(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        for_size: bool,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let key = (self.cur, *load, *first, sampler, for_size, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
@@ -11220,6 +11413,12 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, r, m16))
     }
 
+    fn half_bits(&mut self, value: V) -> V {
+        let i16t = self.s.m.int(16);
+        let bits = self.s.m.cast(self.cur, Cast::Bitcast, value, i16t);
+        self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)
+    }
+
     /// Half `high` of source `k` of a packed (VOP3P) operation, in the low
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
@@ -11236,14 +11435,12 @@ impl<'a> Lower<'a> {
             self.operand(inst, &op)?
         };
         let c = self.cur;
-        let x = if sel {
+        Ok(if sel {
             let k16 = self.s.m.i32(16);
             self.s.m.bin(c, Bin::LShr, x, k16)
         } else {
             x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        })
     }
 
     /// Half `high` of source `k` of `v_pk_fmac_f16`, in the low 16 bits: a
@@ -11260,14 +11457,12 @@ impl<'a> Lower<'a> {
         }
         let x = self.operand(inst, &op)?;
         let c = self.cur;
-        let x = if high {
+        Ok(if high {
             let k16 = self.s.m.i32(16);
             self.s.m.bin(c, Bin::LShr, x, k16)
         } else {
             x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        })
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
@@ -11289,6 +11484,8 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let native = super::native_f16() && !v.clamp
+            && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "fmac_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -11298,6 +11495,20 @@ impl<'a> Lower<'a> {
                 } else {
                     self.packed_src(inst, k, high, float)?
                 };
+                if native {
+                    let i16t = self.s.m.int(16);
+                    let half = self.s.m.half();
+                    let mut h = self.s.m.cast(c, Cast::Trunc, h, i16t);
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let sign = self.s.m.int_const(i16t, i64::from(i16::MIN));
+                        h = self.s.m.bin(c, Bin::Xor, h, sign);
+                    }
+                    xs.push(self.s.m.cast(c, Cast::Bitcast, h, half));
+                    continue;
+                }
+                let mask = self.s.m.i32(0xFFFF);
+                let h = self.s.m.bin(c, Bin::And, h, mask);
                 if float {
                     let mut f = self
                         .s
@@ -11311,6 +11522,18 @@ impl<'a> Lower<'a> {
                 } else {
                     xs.push(h);
                 }
+            }
+            if native {
+                let value = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    _ => {
+                        let half = self.s.m.half();
+                        self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &xs)
+                    }
+                };
+                halves.push(self.half_bits(value));
+                continue;
             }
             let r = if float {
                 let mut f = match op {
@@ -14570,7 +14793,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -15267,5 +15490,87 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn the_code_table_starts_after_the_instructions() {
+        // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+        let mut words = vec![0xBF80_0000, S_ENDPGM];
+        words.extend(0..1000u32);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let at = |offset: u32, dynamic: bool| resource::Address {
+            param: resource::CODE,
+            offset,
+            dynamic: dynamic.then_some(ir::Value(0)),
+        };
+        let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+        assert_eq!(code_table_start(&p, &[&computed], 0), 8);
+        assert_eq!(code_table_start(&p, &[&computed, &fixed_after], 0), 8);
+        assert_eq!(code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
+        assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
+    }
+
+    #[test]
+    fn divergent_broadcast_quad_read_is_guarded() {
+        use super::Lower;
+
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0001, // s_cbranch_execz the one-word divergent body
+            0x7E04_0282, // v_mov_b32 v2, 1
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let all = super::all_lane_blocks(&st).expect("a structured program");
+        let divergent = all.iter().position(|&a| !a).expect("a divergent block");
+        let plain = all.iter().position(|&a| a).expect("a full-lane block");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let bad = std::collections::HashMap::new();
+        let mut l = Lower::new(&parts, &bad, false);
+        let ballot = "dx.op.waveActiveBallot";
+
+        // A one-source broadcast in a divergent block emits a ballot guard.
+        l.cur_ir = divergent;
+        let x = l.s.m.i32(7);
+        l.quad_read(x, [1, 1, 1, 1]);
+        assert_eq!(l.s.m.call_count(ballot), 1, "broadcast skipped guard");
+
+        // Identity fast path in a full-lane block adds no guard.
+        l.cur_ir = plain;
+        let x = l.s.m.i32(7);
+        l.quad_read(x, [0, 1, 2, 3]);
+        assert_eq!(l.s.m.call_count(ballot), 1, "identity added guard");
     }
 }

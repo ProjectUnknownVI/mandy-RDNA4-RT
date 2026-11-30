@@ -828,6 +828,34 @@ fn wait_for_writes(this: This) -> bool {
     needed
 }
 
+/// Whether per-resource UAV barriers are enabled for title barrier groups and
+/// buffer barriers (`LEONIDA_SCOPED_BARRIERS=1`, off by default). Ported from
+/// XaviFortes/VIctory-RDNA a55664e78.
+pub(crate) fn scoped_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+/// `[scoped_groups, global_groups, scoped_bufs, global_bufs, coalesced_groups]`.
+pub(crate) static SCOPED_BARRIER_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Logs scoped vs global barrier counts when `LEONIDA_SCOPED_BARRIERS=1` is active.
+#[cfg(windows)]
+pub(crate) fn scoped_barrier_line(frames: f64) {
+    if !scoped_barriers() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let [sg, gg, sb, gb, cg] = [0, 1, 2, 3, 4].map(|i| SCOPED_BARRIER_STATS[i].swap(0, Relaxed) as f64 / frames);
+    if sg + gg + sb + gb + cg > 0.0 {
+        tracing::info!(
+            "scoped barriers per frame (LEONIDA_SCOPED_BARRIERS=1): groups {sg:.0} scoped / {gg:.0} global ({cg:.0} coalesced); \
+             buffer barriers {sb:.0} scoped / {gb:.0} global"
+        );
+    }
+}
+
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
 const UAV_BARRIER: Barrier = Barrier {
@@ -837,6 +865,273 @@ const UAV_BARRIER: Barrier = Barrier {
     second: 0,
     last: 0,
 };
+
+/// Enhanced barrier group header (`D3D12_BARRIER_GROUP`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct BarrierGroup {
+    pub(crate) kind: u32,
+    pub(crate) count: u32,
+    pub(crate) barriers: *const u8,
+}
+
+/// Enhanced buffer barrier (`D3D12_BUFFER_BARRIER`, 40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct BufferBarrier {
+    pub(crate) sync_before: u32,
+    pub(crate) sync_after: u32,
+    pub(crate) access_before: u32,
+    pub(crate) access_after: u32,
+    pub(crate) resource: This,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+/// Enhanced texture barrier (`D3D12_TEXTURE_BARRIER`, 64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct TextureBarrier {
+    pub(crate) sync_before: u32,
+    pub(crate) sync_after: u32,
+    pub(crate) access_before: u32,
+    pub(crate) access_after: u32,
+    pub(crate) layout_before: u32,
+    pub(crate) layout_after: u32,
+    pub(crate) resource: This,
+    pub(crate) subresources: [u32; 6],
+    pub(crate) flags: u32,
+}
+
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_GROUP, D3D12_BUFFER_BARRIER, D3D12_TEXTURE_BARRIER,
+    };
+    assert!(size_of::<BarrierGroup>() == size_of::<D3D12_BARRIER_GROUP>());
+    assert!(size_of::<BufferBarrier>() == size_of::<D3D12_BUFFER_BARRIER>());
+    assert!(size_of::<TextureBarrier>() == size_of::<D3D12_TEXTURE_BARRIER>());
+};
+
+/// Extracted resource handles from a title's enhanced barrier groups.
+pub(crate) enum BarrierGroupExtract {
+    /// All groups were empty (`NumBarriers == 0`).
+    Empty,
+    /// Every barrier entry named a non-null title resource.
+    Scoped(Vec<u64>),
+    /// At least one global, null-resource, or unknown barrier requires a global wait.
+    Global,
+}
+
+/// Extracts the deduplicated title resource pointers from `count` enhanced
+/// barrier groups, or returns `Global` if any group requires a global wait.
+///
+/// # Safety
+/// `groups`, when non-null, must point to `count` readable `BarrierGroup`s and
+/// each group's `barriers` pointer (when non-null) must point to `group.count`
+/// readable entries of the corresponding barrier type.
+pub(crate) unsafe fn extract_barrier_group_resources(
+    count: u32,
+    groups: *const u8,
+) -> BarrierGroupExtract {
+    if count == 0 {
+        return BarrierGroupExtract::Empty;
+    }
+    if groups.is_null() {
+        return BarrierGroupExtract::Global;
+    }
+    // SAFETY: caller guarantees `groups` points to `count` `BarrierGroup`s.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+    let mut resources: Vec<u64> = Vec::new();
+    for group in groups {
+        if group.count == 0 {
+            continue;
+        }
+        match group.kind {
+            // D3D12_BARRIER_TYPE_GLOBAL
+            0 => return BarrierGroupExtract::Global,
+            // D3D12_BARRIER_TYPE_TEXTURE
+            1 => {
+                if group.barriers.is_null() {
+                    return BarrierGroupExtract::Global;
+                }
+                // SAFETY: caller guarantees `group.barriers` points to `group.count` texture barriers.
+                let items = unsafe {
+                    std::slice::from_raw_parts(
+                        group.barriers.cast::<TextureBarrier>(),
+                        group.count as usize,
+                    )
+                };
+                for item in items {
+                    if item.resource.is_null() {
+                        return BarrierGroupExtract::Global;
+                    }
+                    let raw = item.resource as u64;
+                    if !resources.contains(&raw) {
+                        resources.push(raw);
+                    }
+                }
+            }
+            // D3D12_BARRIER_TYPE_BUFFER
+            2 => {
+                if group.barriers.is_null() {
+                    return BarrierGroupExtract::Global;
+                }
+                // SAFETY: caller guarantees `group.barriers` points to `group.count` buffer barriers.
+                let items = unsafe {
+                    std::slice::from_raw_parts(
+                        group.barriers.cast::<BufferBarrier>(),
+                        group.count as usize,
+                    )
+                };
+                for item in items {
+                    if item.resource.is_null() {
+                        return BarrierGroupExtract::Global;
+                    }
+                    let raw = item.resource as u64;
+                    if !resources.contains(&raw) {
+                        resources.push(raw);
+                    }
+                }
+            }
+            _ => return BarrierGroupExtract::Global,
+        }
+    }
+    if resources.is_empty() {
+        BarrierGroupExtract::Empty
+    } else {
+        BarrierGroupExtract::Scoped(resources)
+    }
+}
+
+/// A resolved host resource for a targeted UAV barrier, keeping any shadow
+/// `Arc` alive for the duration of the `ResourceBarrier` call.
+#[cfg(windows)]
+struct ResolvedUav {
+    raw: This,
+    _keep: Option<std::sync::Arc<crate::shadow::Shadow>>,
+}
+
+#[cfg(windows)]
+fn is_uav_capable(res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // SAFETY: `res` is a live `ID3D12Resource`.
+    let desc = unsafe { res.GetDesc() };
+    desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+#[cfg(windows)]
+fn resolve_uav_target(resource: This) -> Option<ResolvedUav> {
+    use windows::core::Interface;
+    if resource.is_null() || !crate::resource::is_resource(resource) {
+        return None;
+    }
+    // Depth textures write through their colour twin.
+    if let Some(twin) = crate::resource::twin_resource(resource) {
+        if !is_uav_capable(twin) {
+            return None;
+        }
+        return Some(ResolvedUav {
+            raw: twin.as_raw().cast_const().cast(),
+            _keep: None,
+        });
+    }
+    // Regular textures have a direct host `ID3D12Resource`.
+    if let Some(tex) = crate::resource::host_resource(resource) {
+        if !is_uav_capable(tex) {
+            return None;
+        }
+        return Some(ResolvedUav {
+            raw: tex.as_raw().cast_const().cast(),
+            _keep: None,
+        });
+    }
+    // Buffers resolve through their host shadow copy; fall back if unresolved
+    // or if multiple shadows overlap the buffer range.
+    if let Some((ptr, len)) = crate::resource::buffer_bytes(resource) {
+        return match crate::shadow::barrier_target(ptr as u64, len) {
+            crate::shadow::BarrierTarget::One(shadow) => {
+                if !is_uav_capable(&shadow.buffer) {
+                    return None;
+                }
+                let raw = shadow.buffer.as_raw().cast_const().cast();
+                Some(ResolvedUav {
+                    raw,
+                    _keep: Some(shadow),
+                })
+            }
+            crate::shadow::BarrierTarget::Unresolved
+            | crate::shadow::BarrierTarget::Multiple => None,
+        };
+    }
+    None
+}
+
+/// Emits targeted UAV barriers for `resources`, falling back to a single
+/// global `pResource = NULL` UAV barrier if any resource is null, unresolved,
+/// or aliases multiple host copies.
+#[cfg(windows)]
+fn emit_scoped_uav_barriers(list: &crate::host::HostList, resources: &[u64]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+
+    let mut resolved: Vec<ResolvedUav> = Vec::with_capacity(resources.len());
+    let mut host: Vec<Barrier> = Vec::with_capacity(resources.len());
+    let mut need_global = resources.is_empty();
+    for &raw in resources {
+        let Some(target) = resolve_uav_target(raw as This) else {
+            need_global = true;
+            break;
+        };
+        if !host.iter().any(|b| b.first == target.raw) {
+            host.push(Barrier {
+                kind: 2,
+                flags: 0,
+                first: target.raw,
+                second: 0,
+                last: 0,
+            });
+            resolved.push(target);
+        }
+    }
+    if need_global {
+        SCOPED_BARRIER_STATS[1].fetch_add(1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        return;
+    }
+    SCOPED_BARRIER_STATS[0].fetch_add(1, Relaxed);
+    // SAFETY: the same layout; borrowed resource pointers kept alive by `resolved`.
+    let slice = unsafe {
+        std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len())
+    };
+    // SAFETY: an open list and live resources.
+    unsafe { list.list.ResourceBarrier(slice) };
+    drop(resolved);
+}
+
+/// Called by the thin stream translator when `LEONIDA_SCOPED_BARRIERS=1`
+/// recorded specific title resource handles for a `Barrier` group call.
+pub(crate) fn barrier_groups_scoped(this: This, resources: &[u64]) {
+    #[cfg(windows)]
+    if !resources.is_empty()
+        && let Some(list) = host_list(this)
+    {
+        with_state(this, |_, state| state.synced());
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::barrier_test() & 1 != 0 {
+            return;
+        }
+        emit_scoped_uav_barriers(list, resources);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, resources);
+}
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -854,9 +1149,43 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it (unless
-        // the list has nothing to wait for: `State::wait_for_writes`).
-        if barriers.iter().any(|b| {
+        // a barrier on one waits for every shader write before it, unless
+        // `LEONIDA_SCOPED_BARRIERS=1` resolves each buffer to its host shadow.
+        let mut kept_shadows: Vec<ResolvedUav> = Vec::new();
+        if scoped_barriers() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut need_global = false;
+            let mut scoped_any = false;
+            for b in barriers {
+                if b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some() {
+                    if let Some(target) = resolve_uav_target(b.first) {
+                        scoped_any = true;
+                        if !host.iter().any(|h| h.kind == 2 && h.first == target.raw) {
+                            host.push(Barrier {
+                                kind: 2,
+                                flags: 0,
+                                first: target.raw,
+                                second: 0,
+                                last: 0,
+                            });
+                            kept_shadows.push(target);
+                        }
+                    } else {
+                        need_global = true;
+                    }
+                }
+            }
+            if need_global {
+                if wait_for_writes(this) {
+                    host.push(UAV_BARRIER);
+                    SCOPED_BARRIER_STATS[3].fetch_add(1, Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                }
+            } else if scoped_any {
+                SCOPED_BARRIER_STATS[2].fetch_add(1, Relaxed);
+            }
+        } else if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) && wait_for_writes(this)
         {
@@ -878,6 +1207,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
+        drop(kept_shadows);
     }
     0
 }
@@ -1040,6 +1370,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+            crate::texture::host_write_listed(list, output);
         }
         state.replay(list);
     });
@@ -1100,8 +1431,12 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    let placed = list.place_copy(to as usize, from as usize, len);
+    let late = !placed && crate::host::HostList::late_size_copy(to as usize, from as usize, len);
+    if placed {
         with_state(this, |_, state| state.copied());
+    } else if late {
+        list.defer_write(to, crate::queue::Written::From(from as u64), len);
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1284,6 +1619,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            crate::texture::host_write_listed(list, dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1302,6 +1638,38 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // As for a region copy (`crate::resource::placed_twins`).
+            for (twin, twin_levels) in crate::resource::placed_twins(dst) {
+                // A whole copy only into a twin of as many levels and a format
+                // of the same family; others get region copies only.
+                let same = crate::resource::texture_memory(dst).zip(crate::resource::texture_memory(twin)).is_some_and(|((_, a), (_, b))| {
+                    // SAFETY: 56 bytes in the description's layout each.
+                    let (a, b) = unsafe {
+                        (
+                            std::ptr::from_ref(&a).cast::<[u32; 14]>().read_unaligned(),
+                            std::ptr::from_ref(&b).cast::<[u32; 14]>().read_unaligned(),
+                        )
+                    };
+                    a[7] >> 16 == twin_levels
+                        && crate::resource::family(crate::resource::pc_format(a[8]))
+                            == crate::resource::family(crate::resource::pc_format(b[8]))
+                });
+                if !same {
+                    continue;
+                }
+                if !crate::texture::host_wrote(twin as usize) {
+                    crate::resource::want_level(twin, 0);
+                }
+                let Some(other) = crate::resource::host_resource(twin) else {
+                    continue;
+                };
+                crate::texture::card_writes(list, twin, other, None);
+                crate::texture::host_written(twin);
+                crate::texture::host_write_listed(list, twin);
+                ensure_state(list, twin, COPY_DEST);
+                // SAFETY: an open list; live textures laid out alike.
+                unsafe { list.list.CopyResource(other, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1493,6 +1861,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1606,6 +1975,47 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // Views placed over the destination before this copy have resources
+        // of their own (`crate::resource::placed_twins`): they get the copy too.
+        let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
+            // SAFETY: 56 bytes in the description's layout.
+            (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
+        });
+        for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
+            // The same level and layer in the twin, which may have fewer levels.
+            let sub = dst.footprint.offset as u32;
+            let (level, layer) = (sub % dst_levels, sub / dst_levels);
+            if level >= twin_levels.max(1) {
+                continue;
+            }
+            // All of its levels, as the destination has (a copy made of the
+            // levels views showed would take the copy's levels at other indices).
+            if !crate::texture::host_wrote(twin as usize) {
+                crate::resource::want_level(twin, 0);
+            }
+            let Some(other) = crate::resource::host_resource(twin) else {
+                continue;
+            };
+            let twin_sub = level + layer * twin_levels.max(1);
+            crate::texture::card_writes(list, twin, other, Some(twin_sub));
+            crate::texture::host_written(twin);
+            crate::texture::host_write_listed(list, twin);
+            ensure_state(list, twin, COPY_DEST);
+            let mut location = dst;
+            location.resource = other.as_raw().cast_const().cast();
+            location.footprint.offset = u64::from(twin_sub);
+            // SAFETY: as above; the twin is laid out as the destination.
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const from).cast(),
+                    host_box,
+                )
+            };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1723,6 +2133,7 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
@@ -2620,24 +3031,37 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    // Diagnostics: counted, and left out under `LEONIDA_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if count > 0 {
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        if crate::copystat::barrier_test() & 1 != 0 {
-            return;
-        }
-    }
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
+        use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::barrier_test() & 1 != 0 {
+            return;
+        }
+        if scoped_barriers() && !groups.is_null() {
+            // SAFETY: the title passes `count` barrier groups.
+            match unsafe { extract_barrier_group_resources(count, groups) } {
+                BarrierGroupExtract::Empty => return,
+                BarrierGroupExtract::Scoped(resources) => {
+                    emit_scoped_uav_barriers(list, &resources);
+                    return;
+                }
+                BarrierGroupExtract::Global => {}
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         // (Not where the list has nothing to wait for:
         // `State::wait_for_writes`.)
         if wait_for_writes(this) {
+            if scoped_barriers() {
+                SCOPED_BARRIER_STATS[1].fetch_add(1, Relaxed);
+            }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2645,7 +3069,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -3034,5 +3458,133 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn extract_barrier_group_resources_handles_buffer_texture_global_and_null() {
+        let r1 = 0x1111usize as This;
+        let r2 = 0x2222usize as This;
+        let bufs = [BufferBarrier {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+            resource: r1,
+            offset: 0,
+            size: 128,
+        }];
+        let texs = [TextureBarrier {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+            layout_before: 0,
+            layout_after: 0,
+            resource: r2,
+            subresources: [0; 6],
+            flags: 0,
+        }];
+        let groups = [
+            BarrierGroup { kind: 2, count: 1, barriers: bufs.as_ptr().cast() },
+            BarrierGroup { kind: 1, count: 1, barriers: texs.as_ptr().cast() },
+        ];
+        // SAFETY: valid local arrays.
+        match unsafe { extract_barrier_group_resources(2, groups.as_ptr().cast()) } {
+            BarrierGroupExtract::Scoped(v) => assert_eq!(v, vec![r1 as u64, r2 as u64]),
+            _ => panic!("expected scoped resources"),
+        }
+
+        let null_bufs = [BufferBarrier {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+            resource: std::ptr::null(),
+            offset: 0,
+            size: 128,
+        }];
+        let null_group = [BarrierGroup { kind: 2, count: 1, barriers: null_bufs.as_ptr().cast() }];
+        // SAFETY: valid local array.
+        assert!(matches!(
+            unsafe { extract_barrier_group_resources(1, null_group.as_ptr().cast()) },
+            BarrierGroupExtract::Global
+        ));
+
+        let empty_group = [BarrierGroup { kind: 2, count: 0, barriers: std::ptr::null() }];
+        // SAFETY: valid local array.
+        assert!(matches!(
+            unsafe { extract_barrier_group_resources(1, empty_group.as_ptr().cast()) },
+            BarrierGroupExtract::Empty
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_uav_barriers_pass_d3d12_debug_layer() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.unwrap();
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }
+                .unwrap();
+
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut resource,
+            )
+        }
+        .unwrap();
+        let resource = resource.unwrap();
+
+        let barriers = [
+            Barrier {
+                kind: 2,
+                flags: 0,
+                first: resource.as_raw().cast_const().cast(),
+                second: 0,
+                last: 0,
+            },
+            UAV_BARRIER,
+        ];
+        // SAFETY: `Barrier` has identical layout to `D3D12_RESOURCE_BARRIER`; `resource` is alive.
+        let d3d_barriers = unsafe {
+            std::slice::from_raw_parts(
+                barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                barriers.len(),
+            )
+        };
+        unsafe { list.ResourceBarrier(d3d_barriers) };
+        unsafe { list.Close() }.expect("targeted and global UAV barriers must close cleanly");
     }
 }

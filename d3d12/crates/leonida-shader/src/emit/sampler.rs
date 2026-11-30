@@ -49,9 +49,16 @@ impl StaticSampler {
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
-        // wrap, mirror, clamp, mirror once; the half-border modes have no
-        // D3D form and become their nearest.
-        let address = |m: u32| [1, 2, 3, 5, 3, 5, 4, 5][m as usize];
+        // wrap, mirror, clamp, mirror once; half-border (`4`) maps to BORDER (`4`)
+        // unless `LEONIDA_SAMPLER_STATIC_HALF_BORDER=0` restores CLAMP (`3`).
+        let half_border = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var_os("LEONIDA_SAMPLER_STATIC_HALF_BORDER").is_none_or(|v| v != "0")
+            })
+        };
+        let hb = if half_border { 4 } else { 3 };
+        let address = |m: u32| [1, 2, 3, 5, hb, 5, 4, 5][m as usize];
         let (mag, min, mip) = (bits(w[2], 20, 2), bits(w[2], 22, 2), bits(w[2], 26, 2));
         let reduction = match bits(w[0], 29, 2) {
             1 => 2,

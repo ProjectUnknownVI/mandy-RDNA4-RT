@@ -69,15 +69,33 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// `LEONIDA_SUBMIT_CCD1=1`: on homogeneous dual-CCD processors (>= 24 logical
+/// processors, e.g. 16C/32T Ryzen), prefer the upper half of CPU sets (CCD 1)
+/// for our submit/helper threads so they do not contend with the title's
+/// console-pinned threads on LPs 0..13 (CCD 0).
+fn prefer_ccd1() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_SUBMIT_CCD1").is_some_and(|v| v == "1"))
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize, &'static str)> = std::sync::OnceLock::new();
+    let (fast, of, kind) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let best = fast_of(&sets);
+        if !best.is_empty() {
+            (best, sets.len(), "fast cores")
+        } else if prefer_ccd1() && sets.len() >= 24 {
+            let half = sets.len() / 2;
+            let upper: Vec<u32> = sets[half..].iter().map(|c| c.0).collect();
+            (upper, sets.len(), "upper CCD cores")
+        } else {
+            (Vec::new(), sets.len(), "fast cores")
+        }
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
@@ -86,9 +104,9 @@ fn ask(what: &str, from: u32) {
     // SAFETY: our own thread and a list of the system's own set ids.
     let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
     if ok == 0 {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+        tracing::warn!(what, kind, error = %std::io::Error::last_os_error(), "the thread could not be kept on the preferred cores");
     } else {
-        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (LEONIDA_FAST_CORES=0: not)");
+        tracing::info!(what, kind, fast = fast.len(), of, "the thread is kept on the preferred cores");
     }
 }
 

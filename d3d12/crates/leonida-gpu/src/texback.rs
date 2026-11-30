@@ -114,9 +114,9 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let _mapping = crate::watch::title_memory_reading_range(at, size);
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }
@@ -371,15 +371,15 @@ fn write(landing: &Landing) {
     const KEPT: usize = 32 << 20;
     let asked = std::time::Instant::now();
     let light = light();
-    let _mapping = crate::watch::title_memory_reading();
+    let (at, end) = (landing.ticket.at, landing.ticket.end);
+    let size = end.saturating_sub(at);
+    let _mapping = crate::watch::title_memory_reading_range(at, size);
     let _ticket_guard = (!light).then(|| TICKETS.lock().unwrap_or_else(|e| e.into_inner()));
     let working = spent(stat::TB_WAIT, asked);
     if !landing.ticket.valid.load(Ordering::Acquire) {
         stale();
         return;
     }
-    let (at, end) = (landing.ticket.at, landing.ticket.end);
-    let size = end - at;
     // The texture as it will be, in `tiled` (`size` bytes); whether it is.
     let tile = |tiled: &mut [u8]| {
         // Keep title bytes the subresources do not cover.

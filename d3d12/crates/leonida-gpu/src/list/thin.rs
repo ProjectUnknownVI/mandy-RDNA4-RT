@@ -66,6 +66,7 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    after_barrier_group: bool,
 }
 
 impl Drop for Front {
@@ -84,6 +85,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.after_barrier_group = false;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -100,6 +102,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.note_barrier_boundary(op, args.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
@@ -112,6 +115,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.note_barrier_boundary(op, args.len());
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -127,6 +131,57 @@ impl Front {
         self.words[at] = op | len << 16;
         if self.words.len() >= CHUNK {
             self.hand_over();
+        }
+    }
+
+    fn note_barrier_boundary(&mut self, op: u64, arg_words: usize) {
+        use Plain::*;
+        if op == BARRIER_GROUPS {
+            // Only a global barrier group (1 word: `[count]`) covers every
+            // resource; scoped barrier groups (`[count, res...]`) must not
+            // suppress subsequent barriers for other resources.
+            self.after_barrier_group = arg_words == 1;
+        } else if self.after_barrier_group
+            && !matches!(op, COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | HEAPS)
+            && ![COMPUTE_TABLE, GRAPHICS_TABLE, COMPUTE_CONSTANT, GRAPHICS_CONSTANT, COMPUTE_VIEW, GRAPHICS_VIEW]
+                .into_iter()
+                .any(|bind| op == bind as u64)
+        {
+            // Only bindings that update CPU-side state can share the wait.
+            // Any potentially recorded GPU work starts a new interval.
+            self.after_barrier_group = false;
+        }
+    }
+
+    fn barrier_groups(&mut self, count: u32) {
+        if count == 0 || self.closed || self.recording.is_none() {
+            return;
+        }
+        if self.after_barrier_group {
+            super::SCOPED_BARRIER_STATS[4].fetch_add(1, Relaxed);
+            return;
+        }
+        self.put(BARRIER_GROUPS, &[u64::from(count)]);
+    }
+
+    fn barrier_groups_with(&mut self, count: u32, groups: *const u8, scoped: bool) {
+        if count == 0 || self.closed || self.recording.is_none() {
+            return;
+        }
+        if !scoped {
+            self.barrier_groups(count);
+            return;
+        }
+        // SAFETY: the title passes `count` barrier groups.
+        match unsafe { super::extract_barrier_group_resources(count, groups) } {
+            super::BarrierGroupExtract::Empty => {}
+            super::BarrierGroupExtract::Global => self.barrier_groups(count),
+            super::BarrierGroupExtract::Scoped(resources) => {
+                let mut args = Vec::with_capacity(1 + resources.len());
+                args.push(u64::from(count));
+                args.extend_from_slice(&resources);
+                self.put(BARRIER_GROUPS, &args);
+            }
         }
     }
 
@@ -657,8 +712,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    front(this).barrier_groups_with(count, groups, super::scoped_barriers());
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -829,7 +884,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                if w.len() > 1 {
+                    super::barrier_groups_scoped(list, &w[1..]);
+                } else {
+                    super::barrier_groups(list, n as u32, std::ptr::null());
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1058,5 +1119,97 @@ mod tests {
         let order: Vec<Arc<Recording>> = std::iter::from_fn(|| take_ready(&mut ready)).collect();
         let at = |r: &Arc<Recording>| order.iter().position(|o| Arc::ptr_eq(o, r));
         assert_eq!([at(&waited), at(&first), at(&second)], [Some(0), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn group_waits_coalesce_across_bindings_but_preserve_gpu_order() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.barrier_groups(0);
+        f.barrier_groups(1);
+        f.put(Plain::COMPUTE_TABLE as u64, &[0, 64]);
+        f.barrier_groups(2);
+        f.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        f.barrier_groups(3);
+        let mut ops = f.words.as_slice();
+        let mut barriers = Vec::new();
+        while let Some((&header, body)) = ops.split_first() {
+            if header & 0xffff == BARRIER_GROUPS {
+                barriers.push(body[0]);
+            }
+            ops = &body[(header >> 16) as usize..];
+        }
+        assert_eq!(barriers, [1, 3]);
+    }
+
+    #[test]
+    fn scoped_barrier_groups_forward_resources_and_preserve_distinct_waits() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+
+        let res_a = 0x1000usize as This;
+        let res_b = 0x2000usize as This;
+        let buf_a = [
+            super::BufferBarrier {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: 0,
+                resource: res_a,
+                offset: 0,
+                size: 64,
+            },
+            super::BufferBarrier {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: 0,
+                resource: res_a,
+                offset: 64,
+                size: 64,
+            },
+        ];
+        let buf_b = [super::BufferBarrier {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+            resource: res_b,
+            offset: 0,
+            size: 64,
+        }];
+        let group_a = [super::BarrierGroup {
+            kind: 2,
+            count: buf_a.len() as u32,
+            barriers: buf_a.as_ptr().cast(),
+        }];
+        let group_b = [super::BarrierGroup {
+            kind: 2,
+            count: buf_b.len() as u32,
+            barriers: buf_b.as_ptr().cast(),
+        }];
+        let group_global = [super::BarrierGroup {
+            kind: 0,
+            count: 1,
+            barriers: std::ptr::null(),
+        }];
+
+        f.barrier_groups_with(1, group_a.as_ptr().cast(), true);
+        f.barrier_groups_with(1, group_b.as_ptr().cast(), true);
+        f.barrier_groups_with(1, group_global.as_ptr().cast(), true);
+
+        let mut ops = f.words.as_slice();
+        let mut records: Vec<Vec<u64>> = Vec::new();
+        while let Some((&header, body)) = ops.split_first() {
+            let len = (header >> 16) as usize;
+            if header & 0xffff == BARRIER_GROUPS {
+                records.push(body[..len].to_vec());
+            }
+            ops = &body[len..];
+        }
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0], vec![1, res_a as u64]);
+        assert_eq!(records[1], vec![1, res_b as u64]);
+        assert_eq!(records[2], vec![1]);
     }
 }

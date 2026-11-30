@@ -953,3 +953,14 @@ the card's own 55 ms.
   381 BC7 streams (2,866,176 blocks) every one had blocks unlike the DLL's (2,101,646 in all: a block predicted from
   a wrong entry is wrong, and so is every block predicted from it) with the word skipped, and none with it read.
   BC1 (400 streams), BC3, BC5 (120) and BC6 were alike already.
+- **Three picture fixes measured free and turned on (2026-11-29).** Picked writes (`LEONIDA_PICKED_WRITES`, aki's
+  fix for skinned characters' torn and flashing triangles; off since the runtime was taken over, never measured here):
+  standing in turns of 4 s (87 phases in 19 views) the frame's median -0.02 +-0.75 ms, the card's busy time +0.06
+  +-0.45, the submitting thread +0.08 +-0.47; 60 of the 575 buffers the heap shows unordered views of were found
+  written through picked views, and a recorded tour of 598 frames had no fault. A partly mapped texture read again
+  the frame after a write (`LEONIDA_PARTIAL_WRITTEN`, trustno1 dbba4ad7): moving in turns of 4 s (89 phases) the
+  frame's median -0.45 +-1.58 ms, the card -0.47 +-0.44, the submitting thread +0.05 +-0.38. Textures painted
+  through another view looked at every 8 frames for good (`LEONIDA_PAINTED_EVERY`, trustno1 cbf5d68d and 76db3ec3)
+  ran on through all of these with no fault (a look reads 48 KiB). And from VIctory-lap 2a31a14, whether a copy is
+  asked about ahead is noted when its list closes (`Fronts::watched`) instead of asked of every copy at every
+  submission.

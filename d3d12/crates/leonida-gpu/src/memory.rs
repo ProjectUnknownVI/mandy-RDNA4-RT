@@ -69,7 +69,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use leonida_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use leonida_shader::emit::{BVH_CHECK_AT, BVH_CHECKS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_VA_OFFSET};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -84,8 +84,8 @@ const PAGE: u64 = 1 << 16;
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
 const PIECE: usize = 4096;
-/// Pages held, at most (3 GiB).
-const MOST: usize = 3 << 14;
+/// Pages held, at most (4 GiB).
+const MOST: usize = 4 << 14;
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -103,11 +103,124 @@ const BUILT: u64 = 4 << 20;
 const BACK: u64 = 256 << 10;
 /// Pages taken from the faults, of one frame and in all, at most: a ray in a
 /// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
+/// pages there are in the first seconds (run light-4). Raised to 16,384 (1 GiB
+/// out of the 4 GiB arena) after fivenine/victory-proton 869860482 so late-run
+/// ray-traced pages are not left unmapped.
 const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
+const FAULTS_ALL: usize = 16384;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+/// Frames an unowned page must remain uncommitted before its arena slot is
+/// retired.
+const UNCOMMITTED_IDLE: u64 = 8;
+/// Frames a pure leaf-unpacking geometry page (`LEONIDA_BVH_GEOMETRY`) must go
+/// untouched before its arena slot is retired.
+const GEOMETRY_IDLE: u64 = 120;
+/// Frames a retired arena slot waits after clearing the directory entry before
+/// returning to `free`, so in-flight GPU work referencing the old entry finishes.
+const RETIRE_FRAMES: u64 = 8;
+
+/// `LEONIDA_BVH_RECLAIM=0`: keep arena pages forever (as before). Default on:
+/// reclaims uncommitted unowned pages and stale leaf-unpacking geometry pages
+/// through an 8-frame retiring queue so arenas do not exhaust `MOST` (4 GiB).
+fn reclaim_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_BVH_RECLAIM").is_none_or(|v| v != "0"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimReason {
+    Uncommitted,
+    Geometry,
+}
+
+/// Pure reclamation decision for a `Held` page during `look_again`.
+/// Returns `(reason_to_reclaim, updated_uncommitted_since)`.
+fn reclaim_decision(
+    owners: u32,
+    committed: bool,
+    uncommitted_since: Option<u64>,
+    geometry_only: bool,
+    geometry_used: u64,
+    frame: u64,
+) -> (Option<ReclaimReason>, Option<u64>) {
+    if owners > 0 {
+        return (None, if committed { None } else { uncommitted_since });
+    }
+    if !committed {
+        let since = uncommitted_since.unwrap_or(frame);
+        if frame.saturating_sub(since) >= UNCOMMITTED_IDLE {
+            (Some(ReclaimReason::Uncommitted), Some(since))
+        } else {
+            (None, Some(since))
+        }
+    } else if geometry_only && frame.saturating_sub(geometry_used) >= GEOMETRY_IDLE {
+        (Some(ReclaimReason::Geometry), None)
+    } else {
+        (None, None)
+    }
+}
+
+/// `LEONIDA_BVH_GEOMETRY=0`: the index and vertex buffers the leaf unpacking
+/// stage reads are not made ready (as before). Ported from
+/// fivenine/victory-proton f7ace5b8e (GPL-3.0-or-later).
+fn geometry_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_BVH_GEOMETRY").is_none_or(|v| v != "0"))
+}
+
+/// The geometry records at `table` in title memory, while they look like
+/// D3D12 triangle records (48 bytes: transform, index format, vertex format,
+/// index count, vertex count, index buffer, vertex buffer, stride): each one's
+/// index buffer and its bytes (0 without one) and vertex buffer and its bytes.
+fn geometry_records(table: u64) -> Vec<(u64, u64, u64, u64)> {
+    const RECORD: usize = 48;
+    const MOST: usize = 1024;
+    const BIGGEST: u64 = 64 << 20;
+    let title = |a: u64| (1 << 32..1 << 40).contains(&a);
+    let mut out = Vec::new();
+    let mut bytes = [0u8; RECORD];
+    for i in 0..MOST {
+        crate::host::copy_mapped(
+            bytes.as_mut_ptr(),
+            (table as usize + i * RECORD) as *const u8,
+            RECORD,
+            false,
+        );
+        let d = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        let q = |at: usize| u64::from(d(at)) | u64::from(d(at + 4)) << 32;
+        let (index_format, vertex_format, indices, vertices) =
+            (d(8), d(12), u64::from(d(16)), u64::from(d(20)));
+        let (ib, vb, stride) = (q(24), q(32), q(40));
+        // The title's records carry the console's own format codes (0x35 for
+        // 16-bit indices); the program takes 42 (R32_UINT) for 32-bit indices
+        // and any other for 16-bit ones. A record past the last has no buffers.
+        let index_size = match (index_format, ib) {
+            (_, 0) => 0,
+            (42, _) => 4,
+            _ => 2,
+        };
+        let _ = vertex_format;
+        if !title(vb)
+            || !(4..=256).contains(&stride)
+            || vertices == 0
+            || vertices >= 1 << 24
+            || indices >= 1 << 26
+            || (index_size > 0 && (!title(ib) || indices == 0))
+        {
+            break;
+        }
+        let ib_len = (indices * index_size).min(BIGGEST);
+        let vb_len = (vertices * stride).min(BIGGEST);
+        out.push((
+            if index_size > 0 { ib } else { 0 },
+            if index_size > 0 { ib_len } else { 0 },
+            vb,
+            vb_len,
+        ));
+    }
+    out
+}
 
 /// Whether a page given its place at a submission ([`Memory::place`])
 /// remembers the write-watch asking it was taken at (on;
@@ -141,6 +254,14 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// True only when the page was allocated exclusively for leaf-unpacking
+    /// geometry buffers (`LEONIDA_BVH_GEOMETRY`) and never named by any other
+    /// builder/shader/fault path.
+    geometry_only: bool,
+    /// Last frame leaf-unpacking geometry referenced this page.
+    geometry_used: u64,
+    /// First frame `look_again` observed this page as uncommitted in title memory.
+    uncommitted_since: Option<u64>,
 }
 
 /// A packed structure the builder came to.
@@ -158,6 +279,8 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
+    /// Host GPU virtual address of each copy in `copies`.
+    copy_vas: Vec<u64>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
@@ -176,6 +299,10 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// Reclaimed arena slots waiting `RETIRE_FRAMES` before returning to `free`.
+    retiring: std::collections::VecDeque<(u64, usize, usize)>,
+    /// Title pages reclaimed as `geometry_only`; tracked to measure any refaults.
+    reclaimed_geometry_pages: std::collections::HashSet<u64>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -208,6 +335,12 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Geometry records whose index and vertex buffers were made ready for
+    /// the leaf unpacking stage.
+    geometry: u64,
+    reclaimed_uncommitted: u64,
+    reclaimed_geometry: u64,
+    reclaimed_refaulted: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -231,15 +364,18 @@ pub(crate) struct Ready {
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
-        let bytes = u64::from(MEMORY_PAGES) * 8;
+        // 16 MiB [copy, offset] directory + 16 MiB parallel 64-bit host page GPU VA table.
+        let bytes = u64::from(MEMORY_PAGES) * 16;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        // Fault pages followed by hardware BVH check counters (`LEONIDA_HW_BVH_CHECK=1`).
+        let dwords = MEMORY_FAULTS + BVH_CHECKS;
+        let (faults, data) = host.shared_buffer(u64::from(dwords) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -247,6 +383,7 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
+            copy_vas: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -257,6 +394,8 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            retiring: std::collections::VecDeque::new(),
+            reclaimed_geometry_pages: Default::default(),
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -275,6 +414,36 @@ impl Memory {
         debug_assert!(page < u64::from(MEMORY_PAGES));
         // SAFETY: inside the directory.
         unsafe { self.directory.0.add(page as usize * 2) }
+    }
+
+    /// The parallel 64-bit host GPU VA entry of `page` (at `MEMORY_VA_OFFSET`).
+    fn va_entry(&self, page: u64) -> *mut u64 {
+        debug_assert!(page < u64::from(MEMORY_PAGES));
+        // SAFETY: inside the second half of the 32 MiB directory buffer.
+        unsafe {
+            self.directory
+                .0
+                .cast::<u8>()
+                .add(MEMORY_VA_OFFSET as usize)
+                .cast::<u64>()
+                .add(page as usize)
+        }
+    }
+
+    /// Writes both the parallel 64-bit host GPU VA entry and the `[copy, offset]`
+    /// directory entry for `page`.
+    fn set_page(&self, page: u64, n: usize, offset: u64, read_only: bool) {
+        let page_va = self.copy_vas[n].wrapping_add(offset);
+        // Hardware BVH nodes require 64-byte alignment; bit 0 = 1 signals
+        // mapped-but-unaligned so the shader takes its software fallback.
+        let encoded_va = if page_va & 63 == 0 { page_va } else { 1 };
+        // SAFETY: inside the directory, under the mutex.
+        unsafe { self.va_entry(page).write_volatile(encoded_va) };
+        if read_only {
+            close(self.entry(page), n, offset);
+        } else {
+            fill(self.entry(page), n, offset);
+        }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -321,7 +490,10 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return None;
         }
+        // SAFETY: a live buffer.
+        let gpu_va = unsafe { shadow.buffer.GetGPUVirtualAddress() };
         self.copies.push(shadow);
+        self.copy_vas.push(gpu_va);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
@@ -330,7 +502,24 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        self.map_kind(page, false)
+    }
+
+    /// Like [`Memory::map`], but marks newly allocated arena pages as used
+    /// exclusively for leaf-unpacking geometry (`LEONIDA_BVH_GEOMETRY`).
+    fn map_geometry(&mut self, page: u64) -> bool {
+        self.map_kind(page, true)
+    }
+
+    fn map_kind(&mut self, page: u64, geometry_only: bool) -> bool {
         if self.copy_of(page).is_some() {
+            if let Some(held) = self.pages.get_mut(&page) {
+                if geometry_only {
+                    held.geometry_used = self.frame;
+                } else {
+                    held.geometry_only = false;
+                }
+            }
             return true;
         }
         if !self.possible(page) {
@@ -352,17 +541,17 @@ impl Memory {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    let entry = self.entry(at / PAGE);
+                    let p = at / PAGE;
                     // SAFETY: an entry of the directory.
-                    if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                    if unsafe { self.entry(p).read() } == 0 {
+                        self.set_page(p, n, at - first, true);
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                self.set_page(page, n, start - shadow.span().0, true);
             }
             return true;
         }
@@ -373,7 +562,7 @@ impl Memory {
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
-                fill(self.entry(page), n, 0);
+                self.set_page(page, n, 0, false);
                 return true;
             }
             return false;
@@ -384,7 +573,7 @@ impl Memory {
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
-            self.hold(page, at, copy);
+            self.hold(page, at, copy, geometry_only);
             return true;
         }
         if !self.another() {
@@ -393,12 +582,15 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, at, copy, geometry_only);
         true
     }
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
+        if self.arenas.len().saturating_mul((ARENA / PAGE) as usize) >= MOST {
+            return false;
+        }
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
@@ -412,10 +604,59 @@ impl Memory {
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+    fn hold(&mut self, page: u64, at: usize, copy: usize, geometry_only: bool) {
+        self.pages.insert(
+            page,
+            Held {
+                at,
+                copy,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                owners: 0,
+                theirs: false,
+                geometry_only,
+                geometry_used: self.frame,
+                uncommitted_since: None,
+            },
+        );
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let offset = at as u64 - self.copies[copy].span().0;
+        self.set_page(page, copy, offset, false);
+    }
+
+    /// Moves retired arena slots whose `RETIRE_FRAMES` grace period has elapsed
+    /// back into `free`.
+    fn drain_retiring(&mut self) {
+        while let Some(&(ready_frame, _, _)) = self.retiring.front() {
+            if self.frame < ready_frame {
+                break;
+            }
+            let (_, copy, at) = self.retiring.pop_front().unwrap();
+            self.free.push((copy, at));
+        }
+    }
+
+    /// Clears `page`'s directory entries and retires its arena slot.
+    fn reclaim(&mut self, page: u64, reason: ReclaimReason) {
+        let Some(held) = self.pages.remove(&page) else {
+            return;
+        };
+        // SAFETY: entries of the directory, under the mutex.
+        unsafe {
+            self.va_entry(page).write_volatile(0);
+            self.entry(page).write_volatile(0);
+        }
+        crate::watch::wrote(self.entry(page) as usize, 8);
+        crate::watch::wrote(self.va_entry(page) as usize, 8);
+        self.retiring.push_back((self.frame.saturating_add(RETIRE_FRAMES), held.copy, held.at));
+        match reason {
+            ReclaimReason::Uncommitted => self.stats.reclaimed_uncommitted += 1,
+            ReclaimReason::Geometry => {
+                self.stats.reclaimed_geometry += 1;
+                self.reclaimed_geometry_pages.insert(page);
+            }
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -426,10 +667,16 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
+                let (copy, at) = (held.copy, held.at);
                 self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+                // SAFETY: entries of the directory, under the mutex.
+                unsafe {
+                    self.va_entry(page).write_volatile(0);
+                    self.entry(page).write_volatile(0);
+                }
+                crate::watch::wrote(self.entry(page) as usize, 8);
+                crate::watch::wrote(self.va_entry(page) as usize, 8);
+                self.retiring.push_back((self.frame.saturating_add(RETIRE_FRAMES), copy, at));
             }
         }
         self.stats.gone += 1;
@@ -446,11 +693,41 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
+        let do_reclaim = reclaim_pages();
+        let frame = self.frame;
         for _ in 0..self.order.len().div_ceil(SWEEP) {
+            if self.order.is_empty() {
+                break;
+            }
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+            if let Some(held) = self.pages.get(&page) {
+                let reason = if do_reclaim && held.owners == 0 {
+                    let committed = crate::texture::committed((page * PAGE) as *const u8, PAGE as usize);
+                    let (reason, since) = reclaim_decision(
+                        held.owners,
+                        committed,
+                        held.uncommitted_since,
+                        held.geometry_only,
+                        held.geometry_used,
+                        frame,
+                    );
+                    if let Some(h) = self.pages.get_mut(&page) {
+                        h.uncommitted_since = since;
+                    }
+                    reason
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.reclaim(page, reason);
+                    self.order.swap_remove(self.sweep);
+                    if self.order.is_empty() {
+                        break;
+                    }
+                } else {
+                    self.bring(page, page + 1);
+                }
             } else {
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
@@ -491,7 +768,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+                self.set_page(page, n, page * PAGE - first, false);
             }
         }
     }
@@ -503,6 +780,17 @@ impl Memory {
         let first = address / PAGE;
         let mut end = first;
         while end * PAGE < address + len && self.map(end) {
+            end += 1;
+        }
+        self.bring(first, end);
+    }
+
+    /// Like [`Memory::ready`], but tags newly allocated arena pages as used
+    /// exclusively by leaf-unpacking geometry (`LEONIDA_BVH_GEOMETRY`).
+    fn ready_geometry(&mut self, address: u64, len: u64) {
+        let first = address / PAGE;
+        let mut end = first;
+        while end * PAGE < address + len && self.map_geometry(end) {
             end += 1;
         }
         self.bring(first, end);
@@ -633,8 +921,9 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, at, copy, false);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        crate::watch::wrote(self.va_entry(page) as usize, 8);
         // Taken as of now: the number of the write-watch asking before its
         // bytes go up. Without it the page counted as never taken, and the
         // next [`Memory::bring`] sent all of title memory's bytes up again,
@@ -705,6 +994,9 @@ impl Memory {
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
+                if self.reclaimed_geometry_pages.remove(&page) {
+                    self.stats.reclaimed_refaulted += 1;
+                }
                 self.bring(page, page + 1);
             }
         }
@@ -787,6 +1079,22 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        if s.geometry > 0 {
+            tracing::info!(
+                records = s.geometry,
+                "title memory by address: index and vertex buffers made ready for the leaf unpacking stage since the last line"
+            );
+        }
+        if s.reclaimed_uncommitted > 0 || s.reclaimed_geometry > 0 || s.reclaimed_refaulted > 0 {
+            tracing::info!(
+                uncommitted = s.reclaimed_uncommitted,
+                geometry = s.reclaimed_geometry,
+                refaulted = s.reclaimed_refaulted,
+                free = self.free.len(),
+                retiring = self.retiring.len(),
+                "title memory by address: arena pages reclaimed since the last line (LEONIDA_BVH_RECLAIM)"
+            );
+        }
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
@@ -815,6 +1123,70 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        // Hardware BVH triangle divergence counters (`LEONIDA_HW_BVH_CHECK=1`).
+        let mut check = [0u64; 16];
+        for (k, n) in check.iter_mut().enumerate() {
+            if k == 14 {
+                continue;
+            }
+            // SAFETY: inside the faults mapping (`Memory::new`).
+            unsafe {
+                let at = self.faults.1.add((BVH_CHECK_AT as usize) + k);
+                *n = u64::from(at.read_volatile());
+                at.write_volatile(0);
+            }
+        }
+        let mut sample: Option<[u32; 16]> = None;
+        // SAFETY: inside the faults mapping (`Memory::new`, `BVH_CHECKS == 32`).
+        unsafe {
+            let latch = self.faults.1.add((BVH_CHECK_AT as usize) + 14);
+            if latch.read_volatile() != 0 {
+                let mut words = [0u32; 16];
+                for (k, w) in words.iter_mut().enumerate() {
+                    *w = self.faults.1.add((BVH_CHECK_AT as usize) + 16 + k).read_volatile();
+                }
+                latch.write_volatile(0);
+                sample = Some(words);
+            }
+        }
+        if check[0] > 0 {
+            let per = |n: u64| n as f64 / frames;
+            tracing::info!(
+                "hardware BVH check per frame (LEONIDA_HW_BVH_CHECK): {:.0} tests, {:.0} both; facing {:.1}; \
+                 hw_only {:.1} (near {:.1}, bary_out {:.1}, bad_id {:.1}, non_bad_id {:.1}, bad_ray {:.1}, t_oob {:.1}); \
+                 sw_only {:.1} (near {:.1}); t_diff {:.1}; uv_diff {:.1}; behind {:.1}",
+                per(check[0]),
+                per(check[1]),
+                per(check[2]),
+                per(check[3]),
+                per(check[4]),
+                per(check[10]),
+                per(check[11]),
+                per(check[15]),
+                per(check[12]),
+                per(check[13]),
+                per(check[5]),
+                per(check[6]),
+                per(check[7]),
+                per(check[8]),
+                per(check[9]),
+            );
+            if let Some(w) = sample {
+                let f = |u: u32| f32::from_bits(u);
+                tracing::info!(
+                    "hardware BVH sample (hw_only && !bad_id): kind={} id_byte={:#x} \
+                     hw=({:.6}, {:.6}, {:.6}, {:.6}) sw=({:.6}, {:.6}, {:.6}, {:.6}) \
+                     orig=({:.4}, {:.4}, {:.4}) dir=({:.6}, {:.6}, {:.6}) ext={:.6}",
+                    w[15] >> 8,
+                    w[15] & 0xff,
+                    f(w[0]), f(w[1]), f(w[2]), f(w[3]),
+                    f(w[4]), f(w[5]), f(w[6]), f(w[7]),
+                    f(w[8]), f(w[9]), f(w[10]),
+                    f(w[11]), f(w[12]), f(w[13]),
+                    f(w[14]),
+                );
+            }
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -852,6 +1224,49 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
     threads == Some([1, 1, 1])
         && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+}
+
+/// `LEONIDA_BVH_SIZE_COPY` (VIctory-NVIDIA `1788f11`): small buffer copies
+/// out of the builder's compacted-size pages run behind their list after the
+/// card's size store lands (`HostList::late_size_copy`). On by default whenever
+/// the builder is on (`LEONIDA_BVH_SIZE_COPY=0` disables).
+pub(crate) fn size_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        size_copies_asked(
+            std::env::var("LEONIDA_BVH_SIZE_COPY").ok().as_deref(),
+            crate::pipeline::builder_allowed(),
+        )
+    })
+}
+
+fn size_copies_asked(value: Option<&str>, builder: bool) -> bool {
+    builder && value.is_none_or(|v| v.trim() != "0")
+}
+
+/// 4 KiB pages the builder's size programs store into ([`size_copies`]).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn size_page(at: u64) {
+    SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(at / 4096);
+}
+
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
+pub(crate) fn size_copy_counted(late: bool) {
+    static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = COUNTS[usize::from(late)].fetch_add(1, Relaxed) + 1;
+    if late && (n.is_power_of_two() || n.is_multiple_of(5000)) {
+        tracing::info!(
+            "bvh size copy: {n} small copies out of the builder's sizes done behind their list, {} other small copies left at submission, {} size pages",
+            COUNTS[0].load(Relaxed),
+            SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len()
+        );
+    }
 }
 
 /// Whether one of `lists` asks for sizes.
@@ -938,6 +1353,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.drain_retiring();
         m.take_faults();
         m.look_again();
         m.report();
@@ -952,7 +1368,20 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    if builds && size_copies() && asks_size(written, constants, threads) {
+        size_page(written[0]);
+    }
+    // A compacted size asked for: give the slot its prebuild upper bound at once
+    // (`crate::bvhsize`) so async landings never let the title read stale sizes.
+    if builds
+        && asks_size(written, constants, threads)
+        && let [lo, hi, 1, ..] = *constants
+    {
+        let _bound = crate::bvhsize::asked(list, u64::from(lo) | u64::from(hi) << 32, written[0]);
+        #[cfg(feature = "diagnostics")]
+        m.trace.bound(frame, written[0], _bound);
+    }
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() + m.retiring.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1051,6 +1480,30 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
+    // The builder's stage that unpacks a streamed structure's leaves (groups
+    // of 1,024 threads): it reads each triangle's indices and corners from the
+    // title's own index and vertex buffers through 48-byte geometry records
+    // that no view names. Without mapping them here, their pages read zeros and
+    // streamed walls/floors unpack into zero/degenerate triangles forever.
+    // (Its constants: three zeros, the count, the three axes' scales, 1.)
+    if builds
+        && threads == Some([1024, 1, 1])
+        && geometry_ready()
+        && let [0, 0, 0, _, _, _, _, 1, ..] = *constants
+    {
+        for &table in addresses {
+            if !(1 << 32..1 << 40).contains(&table) || table & 7 != 0 || !named(3, table) {
+                continue;
+            }
+            for (ib, ib_len, vb, vb_len) in geometry_records(table) {
+                if ib_len > 0 {
+                    m.ready_geometry(ib, ib_len);
+                }
+                m.ready_geometry(vb, vb_len);
+                m.stats.geometry += 1;
+            }
+        }
+    }
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
@@ -1142,7 +1595,8 @@ mod trace {
                 if now != was {
                     self.sizes.insert(structure, (now, frame));
                     gone.push(i);
-                    self.say(format!("frame {frame}: size of {structure:#x} at {at:#x} asked in {then}: {was:#x} -> {now:#x}"));
+                    let ours = if crate::bvhsize::bound_at(at) == Some(now) { " (a bound of ours)" } else { "" };
+                    self.say(format!("frame {frame}: size of {structure:#x} at {at:#x} asked in {then}: {was:#x} -> {now:#x}{ours}"));
                 } else if frame > then + 60 {
                     gone.push(i);
                     self.say(format!("frame {frame}: size of {structure:#x} at {at:#x} asked in {then}: still {was:#x}"));
@@ -1151,6 +1605,20 @@ mod trace {
             for i in gone.into_iter().rev() {
                 self.asked.swap_remove(i);
             }
+        }
+
+        pub(super) fn bound(&mut self, frame: u64, at: u64, bound: Option<u64>) {
+            if !on() {
+                return;
+            }
+            let Some(bound) = bound else {
+                self.say(format!("frame {frame}: size at {at:#x}: no bound known"));
+                return;
+            };
+            if let Some(asked) = self.asked.iter_mut().rev().find(|a| a.1 == at) {
+                asked.3 = bound;
+            }
+            self.say(format!("frame {frame}: size at {at:#x}: given the bound {bound:#x}"));
         }
 
         pub(super) fn dispatch(
@@ -1326,5 +1794,34 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn reclaim_decision_respects_owners_grace_and_geometry_idle() {
+        // Owned by a packed structure: never reclaimed here.
+        assert_eq!(reclaim_decision(1, false, Some(0), true, 0, 500), (None, Some(0)));
+        // Uncommitted: records first frame, waits UNCOMMITTED_IDLE frames, then reclaims.
+        assert_eq!(reclaim_decision(0, false, None, false, 0, 100), (None, Some(100)));
+        assert_eq!(
+            reclaim_decision(0, false, Some(100), false, 0, 100 + UNCOMMITTED_IDLE - 1),
+            (None, Some(100))
+        );
+        assert_eq!(
+            reclaim_decision(0, false, Some(100), false, 0, 100 + UNCOMMITTED_IDLE),
+            (Some(ReclaimReason::Uncommitted), Some(100))
+        );
+        // Re-committed before grace expires: clears uncommitted_since.
+        assert_eq!(reclaim_decision(0, true, Some(100), false, 0, 105), (None, None));
+        // Geometry-only page: waits GEOMETRY_IDLE frames since last leaf unpack.
+        assert_eq!(
+            reclaim_decision(0, true, None, true, 200, 200 + GEOMETRY_IDLE - 1),
+            (None, None)
+        );
+        assert_eq!(
+            reclaim_decision(0, true, None, true, 200, 200 + GEOMETRY_IDLE),
+            (Some(ReclaimReason::Geometry), None)
+        );
+        // Non-geometry committed page: never reclaimed while committed.
+        assert_eq!(reclaim_decision(0, true, None, false, 0, 10_000), (None, None));
     }
 }

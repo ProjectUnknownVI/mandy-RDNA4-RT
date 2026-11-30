@@ -41,6 +41,11 @@
 
 use std::collections::HashMap;
 
+#[path = "reuse.rs"]
+mod reuse;
+#[path = "uniformity.rs"]
+mod uniformity;
+
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -262,6 +267,15 @@ impl Module {
                 }
             }
         }
+        if passes & FOLD != 0 && reuse::first_lanes(self) {
+            self.merge(passes);
+        }
+        if passes & REUSE != 0 && reuse::descriptors(self) {
+            self.merge(passes);
+        }
+        if passes & LOADS != 0 && passes & DEAD != 0 {
+            reuse::raw_loads(self);
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
@@ -430,6 +444,36 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// An unsigned upper bound proved from the value's integer operations.
+    pub(crate) fn unsigned_max(&self, v: V, depth: u32) -> Option<u64> {
+        if let Some((_, k)) = self.int_k(v) {
+            return Some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let inst = &self.insts[i as usize];
+        let bits = self.int_bits(inst.ty)?;
+        let upper = |v| self.unsigned_max(v, depth);
+        match &inst.op {
+            Op::Cast(Cast::ZExt, x) => self.int_bits(self.type_of(*x)).map(mask),
+            Op::Bin(Bin::LShr, x, shift) => {
+                let (_, shift) = self.int_k(*shift)?;
+                (shift < u64::from(bits)).then(|| upper(*x).unwrap_or(mask(bits)) >> shift)
+            }
+            Op::Bin(Bin::And, a, b) => upper(*a).into_iter().chain(upper(*b)).min(),
+            Op::Bin(Bin::Add, a, b) => upper(*a)?.checked_add(upper(*b)?).filter(|&max| max <= mask(bits)),
+            Op::Select(_, a, b) => Some(upper(*a)?.max(upper(*b)?)),
+            Op::Call(f, args) => {
+                let [opcode, a, b] = args[..] else { return None };
+                if self.funcs[*f as usize].name != "dx.op.binary.i32" || self.int_k(opcode) != Some((32, 40)) {
+                    return None;
+                }
+                upper(a).into_iter().chain(upper(b)).min()
+            }
+            _ => None,
+        }
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
@@ -512,6 +556,37 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    fn low_operand(&mut self, value: V, ty: Ty, bits: u32) -> Option<V> {
+        if let Some((_, k)) = self.int_k(value) {
+            return Some(self.k(ty, bits, k));
+        }
+        let V::Inst(i) = value else { return None };
+        let Op::Cast(Cast::ZExt | Cast::SExt, low) = self.insts[i as usize].op else {
+            return None;
+        };
+        (self.type_of(low) == ty).then_some(low)
+    }
+
+    fn implied_bit(&self, condition: V, holds: bool, inner: V, depth: u32) -> Option<bool> {
+        if condition == inner {
+            return Some(holds);
+        }
+        let depth = depth.checked_sub(1)?;
+        let V::Inst(i) = condition else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) if holds => self
+                .implied_bit(a, true, inner, depth)
+                .or_else(|| self.implied_bit(b, true, inner, depth)),
+            Op::Bin(Bin::Or, a, b) if !holds => self
+                .implied_bit(a, false, inner, depth)
+                .or_else(|| self.implied_bit(b, false, inner, depth)),
+            Op::Bin(Bin::Xor, a, b) if self.int_k(b) == Some((1, 1)) => {
+                self.implied_bit(a, !holds, inner, depth)
+            }
+            _ => None,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -560,6 +635,12 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::And, _, Some(k)) if k & k.wrapping_add(1) == 0 => {
+                        self.unsigned_max(a, 6).filter(|&n| n <= k).map(|_| a)
+                    }
+                    (Bin::And, Some(k), _) if k & k.wrapping_add(1) == 0 => {
+                        self.unsigned_max(b, 6).filter(|&n| n <= k).map(|_| b)
+                    }
                     _ => None,
                 }
             }
@@ -629,19 +710,27 @@ impl Module {
                 // operands (two guarded writes of one register in a row).
                 let mut inner = false;
                 while let V::Inst(x) = t
-                    && let Op::Select(c2, t2, _) = self.insts[x as usize].op
-                    && c2 == c
+                    && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
+                    && let Some(holds) = self.implied_bit(c, true, c2, 6)
                 {
-                    (t, inner) = (t2, true);
+                    (t, inner) = (if holds { t2 } else { f2 }, true);
                 }
                 while let V::Inst(x) = f
-                    && let Op::Select(c2, _, f2) = self.insts[x as usize].op
-                    && c2 == c
+                    && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
+                    && let Some(holds) = self.implied_bit(c, false, c2, 6)
                 {
-                    (f, inner) = (f2, true);
+                    (f, inner) = (if holds { t2 } else { f2 }, true);
                 }
                 if t == f {
                     return Some(t);
+                }
+                if let V::Inst(test) = c
+                    && let Op::Cmp(p @ (pred::EQ | pred::NE), a, b) = self.insts[test as usize].op
+                {
+                    let (equal, other) = if p == pred::EQ { (t, f) } else { (f, t) };
+                    if (equal, other) == (a, b) || (other, equal) == (a, b) {
+                        return Some(other);
+                    }
                 }
                 if self.int_bits(ty) == Some(1)
                     && self.int_k(t).is_some_and(|k| k.1 == 1)
@@ -649,9 +738,60 @@ impl Module {
                 {
                     return Some(c);
                 }
+                if self.int_bits(ty) == Some(1)
+                    && self.int_k(t) == Some((1, 0))
+                    && self.int_k(f) == Some((1, 1))
+                {
+                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, f);
+                    *changed = true;
+                    return None;
+                }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
                     *changed = true;
+                }
+                None
+            }
+            Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.unary.i32" => {
+                let [code, value] = args[..] else { return None };
+                if self.int_k(code) != Some((32, 30)) {
+                    return None;
+                }
+                let (_, value) = self.int_k(value)?;
+                Some(self.i32((value as u32).reverse_bits()))
+            }
+            Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.binary.i32" => {
+                let [opcode, a, b] = args[..] else { return None };
+                if self.int_k(opcode) != Some((32, 40)) {
+                    return None;
+                }
+                let (x, limit) = if let Some((32, limit)) = self.int_k(b) {
+                    (a, limit)
+                } else {
+                    (b, self.int_k(a)?.1)
+                };
+                if let Some((32, value)) = self.int_k(x) {
+                    return Some(self.k(ty, 32, value.min(limit)));
+                }
+                if self.unsigned_max(x, 6).is_some_and(|max| max <= limit) {
+                    return Some(x);
+                }
+                if let V::Inst(inner) = x
+                    && let Op::Call(inner_f, ref inner_args) = self.insts[inner as usize].op
+                    && inner_f == f
+                    && let [opcode2, low, high] = inner_args[..]
+                    && opcode == opcode2
+                {
+                    let inner_value = match (self.int_k(low), self.int_k(high)) {
+                        (Some((32, k)), _) if k > limit => Some(high),
+                        (_, Some((32, k))) if k > limit => Some(low),
+                        _ => None,
+                    };
+                    if let Some(value) = inner_value {
+                        let bound = self.k(ty, 32, limit);
+                        self.insts[i as usize].op = Op::Call(f, vec![opcode, value, bound]);
+                        *changed = true;
+                    }
                 }
                 None
             }
@@ -696,6 +836,16 @@ impl Module {
                                 k
                             };
                             return Some(self.k(ty, to, k));
+                        }
+                        if op == Cast::Trunc
+                            && let V::Inst(wide) = x
+                            && let Op::Bin(bin @ (Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor), a, b) =
+                                self.insts[wide as usize].op
+                            && let Some(a) = self.low_operand(a, ty, to)
+                            && let Some(b) = self.low_operand(b, ty, to)
+                        {
+                            self.insts[i as usize].op = Op::Bin(bin, a, b);
+                            *changed = true;
                         }
                         // Widened and narrowed again.
                         if op == Cast::Trunc
@@ -762,6 +912,12 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
+            // A size query stays where the lowering put it: AMD's D3D12
+            // compiler (amdxc64, RDNA4) crashes making the pipeline of some
+            // compute programs when one `getDimensions` serves the uses of
+            // another below it (29 `CS_RaytracingResolve` programs). Ported
+            // from VIctory-7900XTX 730e4ab76 (Belobug PR #324).
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
             Op::Call(f, args) => Key::Call(*f, args.clone()),
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
@@ -776,6 +932,52 @@ impl Module {
             return false;
         }
         let effects = self.effects();
+        // Keep buffer `getDimensions` handles (and their heap-index chain)
+        // distinct from load/store handles: AMD's RDNA 4 compiler
+        // (`amdxc64.dll+0x861b9f`) dereferences null if it merges a buffer's
+        // `getDimensions` handle with a load/store handle using the same SSA
+        // heap index.
+        let mut keep_distinct = vec![false; self.insts.len()];
+        let mut mark_stack = Vec::new();
+        for inst in &self.insts {
+            if let Op::Call(f, args) = &inst.op
+                && self.funcs[*f as usize].name == "dx.op.getDimensions"
+                && let Some(&V::Inst(h)) = args.get(1)
+            {
+                mark_stack.push(h);
+            }
+        }
+        while let Some(id) = mark_stack.pop() {
+            if keep_distinct[id as usize] {
+                continue;
+            }
+            keep_distinct[id as usize] = true;
+            match &self.insts[id as usize].op {
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.annotateHandle" || name == "dx.op.createHandleFromHeap" {
+                        if let Some(&V::Inst(a)) = args.get(1) {
+                            mark_stack.push(a);
+                        }
+                    } else if name == "dx.op.binary.i32" {
+                        for arg in args.iter().skip(1) {
+                            if let &V::Inst(a) = arg {
+                                mark_stack.push(a);
+                            }
+                        }
+                    }
+                }
+                Op::Bin(Bin::LShr | Bin::Add, a, b) => {
+                    if let &V::Inst(id_a) = a {
+                        mark_stack.push(id_a);
+                    }
+                    if let &V::Inst(id_b) = b {
+                        mark_stack.push(id_b);
+                    }
+                }
+                _ => {}
+            }
+        }
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -916,6 +1118,7 @@ impl Module {
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
+                    && !keep_distinct[i as usize]
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
@@ -1017,7 +1220,7 @@ impl Module {
                 raise(&mut need, c, Need::Always);
             }
         }
-        let is_float = |t: Ty| matches!(self.types[t.0 as usize], TypeDef::Float | TypeDef::Double);
+        let is_float = |t: Ty| matches!(self.types[t.0 as usize], TypeDef::Half | TypeDef::Float | TypeDef::Double);
         // (every definition comes before its readers in the order, apart from joins)
         for &b in tree.order.iter().rev() {
             for &i in self.blocks[b].body.iter().rev() {
@@ -2677,5 +2880,62 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn get_dimensions_and_its_handles_stay_distinct_from_reuse() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let p8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![p8]);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let dims = m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let voidt = m.void();
+        let create_ty = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let annotate_ty = m.func_ty(handle, vec![i32t, handle, props]);
+        let dims_ty = m.func_ty(dims, vec![i32t, handle, i32t]);
+        let create = m.function("dx.op.createHandleFromHeap", create_ty, Some(Attr::ReadNone), false);
+        let annotate = m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+        let get_dims = m.function("dx.op.getDimensions", dims_ty, Some(Attr::ReadOnly), false);
+
+        let (k0, k1, k66, k72, k216) = (m.i32(0), m.i32(1), m.i32(66), m.i32(72), m.i32(216));
+        let (f0, p0) = (m.bool(false), m.undef(props));
+
+        // Identical heap index computed twice: one for load/store, one for getDimensions.
+        let idx_a = m.bin(b, Bin::Add, k0, k1);
+        let h_a = m.call(b, create, vec![k66, idx_a, f0, f0]);
+        let a_a = m.call(b, annotate, vec![k216, h_a, p0]);
+
+        let idx_b = m.bin(b, Bin::Add, k0, k1);
+        let h_b = m.call(b, create, vec![k66, idx_b, f0, f0]);
+        let a_b = m.call(b, annotate, vec![k216, h_b, p0]);
+
+        let d1 = m.call(b, get_dims, vec![k72, a_b, k0]);
+        let d2 = m.call(b, get_dims, vec![k72, a_b, k0]);
+        let w1 = m.extract(b, d1, 0);
+        let w2 = m.extract(b, d2, 0);
+        let sum = m.bin(b, Bin::Add, w1, w2);
+        // Keep both `a_a` and `sum` observable so DEAD leaves both chains live.
+        let use_ty = m.func_ty(voidt, vec![handle, i32t]);
+        let use_h = m.function("use_handle", use_ty, Some(Attr::NoUnwind), false);
+        m.call(b, use_h, vec![a_a, sum]);
+        m.call(b, writes, vec![k0, sum]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(REUSE | DEAD);
+
+        let count = |name: &str| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == name))
+                .count()
+        };
+        assert_eq!(count("dx.op.getDimensions"), 2, "getDimensions calls must not be CSE'd");
+        assert_eq!(count("dx.op.annotateHandle"), 2, "getDimensions handle must stay distinct from store handle");
+        assert_eq!(count("dx.op.createHandleFromHeap"), 2, "getDimensions heap handle must stay distinct from store handle");
+        m.write();
     }
 }

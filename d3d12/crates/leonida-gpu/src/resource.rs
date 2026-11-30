@@ -1275,6 +1275,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Whether this texture was cut from a pooled heap block (and thus may
+    /// alias memory a previous texture occupied).
+    pub(crate) pooled: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1454,6 +1457,13 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
+        return;
+    }
+    // One the host GPU wrote holds what title memory does not: made again
+    // from title memory it lost it (a baked texture copied into such a
+    // view's resource went black when viewed at a finer mip). Kept; the
+    // copies into it make it whole first (`crate::list`, [`placed_twins`]).
+    if placed_copied() && crate::texture::host_wrote(this as usize) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1649,6 +1659,52 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A texture written through unordered access may never be named by a list
+/// when both writer and reader index it from the view heap (e.g. a virtual
+/// texture indirection page table: 256x256 R16_UINT, 6 levels). Without a
+/// host copy, its slot stays null and every lookup returns page 0.
+/// Ported from cfa18bfbb.
+#[cfg(any(windows, test))]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `LEONIDA_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("LEONIDA_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -1729,7 +1785,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).ok() } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).ok().map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1753,10 +1809,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let texture = match texture {
-            Some(texture) => Ok(texture),
+            Some(texture) => Ok((texture, false)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let texture = match texture {
+        let (texture, pooled) = match texture {
             Ok(texture) => texture,
             Err(NoTexture::Refused) => {
                 r.host.refused.store(true, Relaxed);
@@ -1794,6 +1850,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.pooled = pooled;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -2648,6 +2705,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            pooled: false,
         }
     }
 
@@ -2673,6 +2731,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            pooled: false,
         }
     }
 }
@@ -2791,7 +2850,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, NoTexture> {
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool), NoTexture> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2803,7 +2862,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, NoTexture> {
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool), NoTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2876,7 +2935,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Ok(t);
+        return Ok((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2948,7 +3007,7 @@ fn host_texture_as(
     crate::host::name(&texture, || {
         format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
     });
-    Ok(texture)
+    Ok((texture, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -3432,6 +3491,47 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+/// Whether views placed over a title texture the host copied into read
+/// that texture, and copies into it reach the views placed there before
+/// (`LEONIDA_PLACED_COPIED=0`: no, as before). Ported from VIctory-NVIDIA e530c0034.
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PLACED_COPIED").is_none_or(|v| v != "0"))
+}
+
+/// The resources [`texture_at`] made for views placed where title texture
+/// `this` lies, before the host copied into `this`, laid out alike: the same
+/// width, height and layers, the same bytes per element or block, and no
+/// more levels than `this` (each with its levels). They were filled from
+/// title memory, and a copy into `this` is made into them too, level by
+/// level.
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
+    if this.is_null() || !placed_copied() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+    let address = at as u64;
+    let block = |f: u32| element(pc_format(f));
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| {
+            r != this as usize
+                && (k[4], k[5], k[6]) == (words[4], words[5], words[6])
+                && k[7] & 0xFFFF == words[7] & 0xFFFF
+                && (1..=words[7] >> 16).contains(&(k[7] >> 16))
+                && block(k[8]).is_some()
+                && block(k[8]) == block(words[8])
+        })
+        .map(|((_, k), &r)| (r as This, k[7] >> 16))
+        .collect()
+}
+
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
@@ -3451,6 +3551,16 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // A title texture at that address that the host copied into, laid out
+    // alike, is what the view reads: on the console the copy wrote this very
+    // memory. A resource of our own for the view was filled from title
+    // memory, which the copy never reached (`LEONIDA_PLACED_COPIED=0`: as
+    // before).
+    if placed_copied()
+        && let Some(written) = crate::texture::host_written_like(address, desc)
+    {
+        return Some(written);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
@@ -3494,6 +3604,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    // (The table's lock goes before anything below takes it again.)
+    drop(map);
+    // Over a texture the host copied into, of another block format: its
+    // levels from that texture, not from title memory.
+    if placed_copied()
+        && let Some(source) = crate::texture::host_written_block_like(address, desc)
+    {
+        crate::texture::seed_later(out as This, source);
+    }
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -3791,6 +3910,28 @@ mod tests {
             layout: 1,
             flags: 0,
         }
+    }
+
+    /// A small UAV-only texture (e.g. 256x256 R16_UINT 6-mip VT page table,
+    /// ~175 KiB) gets its host copy when its view is written; targets, depth,
+    /// title-filled textures, buffers, and large UAV textures wait.
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+        }
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
     }
 
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {

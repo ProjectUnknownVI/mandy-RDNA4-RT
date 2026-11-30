@@ -349,6 +349,25 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Minimum size for routing non-32-bit [`XMemAllocDefault`] allocations through
+/// `XMemVirtualAlloc` (`MEM_WRITE_WATCH`) so the GPU side only copies dirty
+/// pages instead of whole-copying large scratch buffers every frame
+/// (`LEONIDA_WATCH_LARGE_XMEM=0` disables).
+const LARGE_XMEM_MIN: usize = 64 << 10;
+
+fn watch_large_xmem() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("LEONIDA_WATCH_LARGE_XMEM").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+fn large_watched() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static SET: LazyLock<Mutex<std::collections::HashSet<usize>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+    &SET
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -363,6 +382,22 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    if watch_large_xmem() && size >= LARGE_XMEM_MIN && layout.align() <= LARGE_XMEM_MIN {
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        if !at.is_null() {
+            large_watched()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(at as usize);
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -393,6 +428,16 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        // Fast-path alignment check avoids touching the mutex for heap blocks.
+        if (address as usize).is_multiple_of(LARGE_XMEM_MIN)
+            && large_watched()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize))
+        {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -2431,6 +2476,27 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+
+        // Large non-32-bit default allocations are write-watched (`LEONIDA_WATCH_LARGE_XMEM`).
+        let big = XMemAllocDefault(2 * MIB, 0);
+        assert!(!big.is_null());
+        assert!((big as usize) >= 1 << 32 && (big as usize) < 1 << 40, "{big:p}");
+        assert_eq!(big as usize % LARGE_XMEM_MIN, 0);
+        let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+        // SAFETY: room for `count` addresses.
+        let watched = unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(
+                0,
+                big,
+                2 * MIB,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        assert_eq!(watched, 0, "large XMemAllocDefault must be MEM_WRITE_WATCH");
+        XMemFreeDefault(big, 0);
+        assert_eq!(query(big).flags, 0, "large XMemFreeDefault must release reservation");
     }
 
     #[test]

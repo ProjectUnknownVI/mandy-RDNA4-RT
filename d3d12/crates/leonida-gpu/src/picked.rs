@@ -1,5 +1,5 @@
 //! Buffers shaders write through views they pick from the heap by an index
-//! they compute (`LEONIDA_PICKED_WRITES`; off by default, [`stage`]).
+//! they compute (`LEONIDA_PICKED_WRITES`; on, stage 1, by default: [`stage`]).
 //!
 //! Which views a draw or dispatch writes through is known from its tables
 //! and root parameters, and their ranges are declared: what is written there
@@ -54,10 +54,18 @@ pub(crate) fn on() -> bool {
 
 /// `LEONIDA_PICKED_WRITES`: 0 (off), 1 (what is found is declared, so that
 /// no refresh sends title memory over it while a flight may write it, and
-/// not landed), 2 (landed too). Leonida: `LEONIDA_AB` can turn it between 0 and
-/// 1 while the title runs (aki-gta6/aki-runtime 975f161 turned its own on for
-/// skinned characters' torn and flashing triangles: a refresh had put title
-/// memory's older bytes over what the skinning passes wrote).
+/// not landed; the default), 2 (landed too). `LEONIDA_AB` can turn it between
+/// 0 and 1 while the title runs.
+///
+/// Leonida: on since 2026-11-29, as aki-gta6/aki-runtime 975f161 turned its own
+/// on for skinned characters' torn and flashing triangles (a refresh had put
+/// title memory's older bytes over what the skinning passes wrote). Here
+/// (Series X, RTX 4060 Ti, standing, in turns of 4 s, 87 phases in 19 views)
+/// it cost nothing to see: the frame's median -0.02 +-0.75 ms, the card's busy
+/// time +0.06 +-0.45, the submitting thread's work +0.08 +-0.47; it found 60 of
+/// the 575 buffers the heap shows unordered views of written through picked
+/// views (507 MB a frame declared for them), and a recorded tour of 598 frames
+/// had no fault.
 fn stage() -> u8 {
     #[cfg(feature = "diagnostics")]
     {
@@ -68,9 +76,9 @@ fn stage() -> u8 {
     }
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("LEONIDA_PICKED_WRITES").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("2") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -253,7 +261,7 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
     if all {
         state.shown.clear();
     }
-    for (copy, from, to) in views.into_iter().filter(|v| v.0.carded() && v.1 < v.2) {
+    for (copy, from, to) in views.into_iter().filter(|v| v.0.carded() && !v.0.no_back_wc() && v.1 < v.2) {
         let e = state.shown.entry(copy.id()).or_insert_with(|| Shown {
             copy: Arc::downgrade(&copy),
             from,
@@ -295,11 +303,15 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
         looked = state.turn(slice());
     }
     let of = |ranges: Vec<(u64, u64, u64)>, count: usize| -> Vec<Range> {
-        COUNTS[count].fetch_add(ranges.iter().map(|r| r.2).sum(), Relaxed);
-        ranges
+        let out: Vec<Range> = ranges
             .into_iter()
-            .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
-            .collect()
+            .filter_map(|(id, at, len)| {
+                let copy = state.shown.get(&id)?.copy.upgrade()?;
+                (!copy.no_back_wc()).then_some((copy, at as usize, len as usize))
+            })
+            .collect();
+        COUNTS[count].fetch_add(out.iter().map(|r| r.2 as u64).sum(), Relaxed);
+        out
     };
     Ranges { written: of(written, 0), looked: of(looked, 1) }
 }

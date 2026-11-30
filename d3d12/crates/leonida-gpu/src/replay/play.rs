@@ -40,6 +40,8 @@ mod upcopies;
 pub const CLAMP: &str = "leonida: argument clamp";
 /// The name of the pipeline that compares and hashes card buffers.
 pub const COMPARE: &str = "leonida: card compare";
+/// The name of the batched card compare/hash pipeline.
+pub const COMPARE_BATCH: &str = "leonida: card compare batch";
 
 /// An upload buffer contents come back through.
 const STAGING: u64 = 256 << 20;
@@ -2022,7 +2024,8 @@ impl Player {
                 .notes
                 .push(format!("{} pipelines match --skip-shader", skip.len()));
         }
-        let hash = self.pipelines_named(COMPARE);
+        let mut hash = self.pipelines_named(COMPARE);
+        hash.extend(self.pipelines_named(COMPARE_BATCH));
         let clamp = self.pipelines_named(CLAMP);
         let compute: HashSet<u32> = self
             .frame
@@ -2434,7 +2437,8 @@ impl Player {
         let version = self.version_of.get(submit).copied().unwrap_or(0);
         let mut clamps = self.pipelines_named(CLAMP);
         clamps.insert(edit::BATCH);
-        let compares = self.pipelines_named(COMPARE);
+        let mut compares = self.pipelines_named(COMPARE);
+        compares.extend(self.pipelines_named(COMPARE_BATCH));
         let mesh: HashSet<u32> = self
             .frame
             .pipelines

@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,18 +23,20 @@ use super::Staging;
 use crate::object::This;
 use crate::resource::HostTexture;
 
-/// [`HostTexture::ahead`]: no upload was asked for yet; one is on its way
-/// here; it has run; one was recorded into a list.
+/// [`HostTexture::ahead`]: no upload was asked for yet; a thread is staging it;
+/// one is on its way here; it has run; one was recorded into a list.
 pub(crate) const NONE: u8 = 0;
 const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
+const BUILDING: u8 = 4;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const MOST: u64 = 128 << 20;
+/// Bytes and textures of one submission at most (2 MiB / 8 textures keeps
+/// copy-queue latency low so slots flip immediately instead of backing up).
+const BATCH: (u64, usize) = (2 << 20, 8);
 
 /// Whether it is on (`LEONIDA_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -100,16 +102,23 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+    let state = copy.ahead.load(Acquire);
+    if state == BUILDING || state == PENDING {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
+        while copy.ahead.load(Acquire) == BUILDING && started.elapsed().as_millis() < 1000 {
+            way = LANDED.wait_timeout(way, std::time::Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if copy.ahead.load(Acquire) == PENDING {
+            return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        }
+        return turned_down();
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = if crate::residency::limited_host_ram() { 64 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -118,18 +127,34 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if copy.ahead.compare_exchange(NONE, BUILDING, AcqRel, Acquire).is_err() {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
+        while copy.ahead.load(Acquire) == BUILDING && started.elapsed().as_millis() < 1000 {
+            way = LANDED.wait_timeout(way, std::time::Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if copy.ahead.load(Acquire) == PENDING {
+            return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        }
         return turned_down();
     }
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
-    let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
-    }) else {
-        copy.ahead.store(LISTED, Relaxed);
+    let Some(staging) = staging else {
+        // Transient staging deferral: leave `NONE` so later retries can still
+        // take the fast copy-queue path instead of permanently poisoning it.
+        let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        copy.ahead.store(NONE, Release);
+        LANDED.notify_all();
         return turned_down();
     };
+    if staging.on_demand || staging.first < staging.level0 || staging.uploaded.load(Relaxed) || !staging.once.load(Relaxed) {
+        let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        copy.ahead.store(LISTED, Release);
+        LANDED.notify_all();
+        return turned_down();
+    }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
@@ -138,7 +163,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        IN_FLIGHT.store(way.len(), Release);
+        job.copy.ahead.store(PENDING, Release);
+        LANDED.notify_all();
     }
     Some(Taken::New(job))
 }
@@ -171,13 +198,15 @@ pub(crate) fn drain() -> usize {
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+    if !matches!(copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire), Err(BUILDING | PENDING)) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while (copy.ahead.load(Acquire) == BUILDING || way.iter().any(|(serial, _)| *serial == copy.serial))
+        && started.elapsed().as_millis() < 1000
+    {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -203,7 +232,12 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = std::env::var("LEONIDA_AHEAD_THREADS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 8);
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -314,7 +348,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
@@ -352,7 +386,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.

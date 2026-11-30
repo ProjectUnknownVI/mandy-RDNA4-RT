@@ -127,7 +127,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{PixelMask, host_settings, set_host_max_wave, set_host_rdna, take_pack_why, with_pixel_mask};
+pub use lower::{
+    PixelMask, host_hw_bvh_active, host_hw_bvh_opcode, host_settings, hw_bvh_switch, hw_bvh_variant,
+    set_host_hw_bvh, set_host_max_wave, set_host_rdna, take_pack_why, with_pixel_mask,
+};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
@@ -139,9 +142,13 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 }
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    AMD_EXT_SPACE, BVH_CHECK_AT, BVH_CHECKS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY,
+    MEMORY_VA_OFFSET, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_STRIDES, SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK,
+    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constant_marks, quad_pixels, quad_place,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -269,6 +276,30 @@ static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
 /// counted: a first run with the switch on translates every program anew.)
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// Standalone translation can emit an opted-in variant without a device.
+// The runtime supplies the actual device capability before translating.
+static NATIVE_F16_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_native_f16_supported(supported: bool) {
+    NATIVE_F16_SUPPORTED.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NATIVE_F16_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether to emit native half arithmetic for opted-in translations (`LEONIDA_NATIVE_F16=1`).
+pub fn native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NATIVE_F16_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_NATIVE_F16").is_some_and(|v| v == "1"))
+        && NATIVE_F16_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -412,6 +443,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(lower::host_hw_bvh_opcode());
+    out.push(lower::hw_bvh_variant());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());

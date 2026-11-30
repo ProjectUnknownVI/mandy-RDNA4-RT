@@ -308,7 +308,39 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64)
+        .filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
+}
+
+fn by_address_sources() -> bool {
+    crate::memory::size_copies()
+}
+
+fn owned(written: bool, in_place: bool, stores_kept: bool, by_address: bool) -> bool {
+    !in_place && (written || (by_address && stores_kept))
+}
+
+/// Maximum size of a title copy out of a builder size page deferred behind its list.
+const LATE_MOST: usize = 64;
+
+impl HostList {
+    /// `LEONIDA_BVH_SIZE_COPY`: whether a copy that cannot be placed is one of
+    /// the builder's compacted sizes into memory the card does not hold: then
+    /// it runs when the list has finished so title memory holds the card's size.
+    pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
+        if !by_address_sources()
+            || len > LATE_MOST
+            || crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place())
+        {
+            return false;
+        }
+        let late = match crate::shadow::peek(src as u64, len as u64) {
+            None => crate::memory::in_size_pages(src as u64, len as u64),
+            Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
+        };
+        crate::memory::size_copy_counted(late);
+        late
+    }
 }
 
 impl HostList {

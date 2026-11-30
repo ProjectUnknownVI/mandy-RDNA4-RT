@@ -107,10 +107,13 @@ pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
+/// Maps a console address mode (`1..=5`, plus Xbox modes `6..=8`) to host D3D12.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        // Console extended modes: 6 = CLAMP_HALF_BORDER, 7/8 = MIRROR_ONCE_*_BORDER.
+        6 => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        7 | 8 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
 }
@@ -293,7 +296,7 @@ mod tests {
     #[test]
     fn bias_address_and_comparison_stay_in_host_bounds() {
         let mut w = [0u32; 27];
-        w[6..9].copy_from_slice(&[0, 6, 3]);
+        w[6..9].copy_from_slice(&[0, 9, 3]);
         w[11] = 24.0f32.to_bits();
         w[16] = 99;
         let d = console(&w, true);
@@ -303,6 +306,18 @@ mod tests {
             [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+
+        // Xbox extended address modes 6 (CLAMP_HALF_BORDER), 7/8 (MIRROR_ONCE_*_BORDER).
+        w[6..9].copy_from_slice(&[6, 7, 8]);
+        let d = console(&w, true);
+        assert_eq!(
+            [d.AddressU, d.AddressV, d.AddressW],
+            [
+                D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+            ]
+        );
 
         w[11] = (-24.0f32).to_bits();
         w[5] = 1; // minimum reduction

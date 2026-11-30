@@ -995,12 +995,29 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// Nothing is stored: the asking (its number) of a structure's compacted
+    /// size into this slot has landed (`crate::bvhsize::landed`).
+    #[cfg(windows)]
+    SizeLanded(u32),
+    /// The bytes title memory holds at this address when the list has run
+    /// (a small copy out of the builder's compacted sizes, `LEONIDA_BVH_SIZE_COPY`).
+    From(u64),
 }
 
 impl Written {
-    /// Stores the low `bytes` (4 or 8) of the value at `at`.
+    /// Stores the low `bytes` (4 or 8) of the value at `at` (for
+    /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::From(src) => {
+                #[cfg(windows)]
+                crate::host::copy_mapped(at, src as *const u8, bytes, true);
+                #[cfg(not(windows))]
+                unsafe {
+                    std::ptr::copy(src as *const u8, at, bytes);
+                }
+                return;
+            }
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1011,6 +1028,11 @@ impl Written {
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
+            #[cfg(windows)]
+            Written::SizeLanded(asking) => {
+                crate::bvhsize::landed(at as u64, asking);
+                return;
+            }
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);

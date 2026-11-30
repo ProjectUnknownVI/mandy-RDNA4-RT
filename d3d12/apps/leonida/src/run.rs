@@ -218,6 +218,8 @@ pub fn run(
     });
     show(&exe_name, image.bind_imports(&TakeDispatch(&with_dlls, take, has_create), policy)?);
     if execute {
+        // Structures' compacted sizes: wrap builder imports before execution.
+        leonida_hle::modules::bvh::wrap_imports(image.base(), image.info());
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { leonida_loader::write_sites::apply_asked(&image_name, image.base(), size) };

@@ -114,6 +114,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             });
         }
     });
+    drop(done_out);
+    drop(slow_out);
+    drop(bad_out);
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -126,6 +129,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
+    );
+    let bad_after_text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    let bad_after: HashSet<&str> = bad_after_text.lines().filter_map(|l| l.split(' ').next()).collect();
+    let mut to_store: Vec<usize> = (0..keys.len())
+        .filter(|&n| (!used || early.contains(keys[n].as_str())) && !bad_after.contains(keys[n].as_str()))
+        .collect();
+    to_store.truncate(limit.unwrap_or(usize::MAX));
+    let (lib_loaded, lib_made, lib_bytes) = known::store_in_library(&dir, &to_store, jobs);
+    println!(
+        "host pipeline library: {lib_loaded} already stored, {lib_made} stored now ({:.2} MB)",
+        lib_bytes as f64 / (1024.0 * 1024.0)
     );
     Ok(())
 }

@@ -29,6 +29,7 @@ pub(crate) enum Tag {
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -68,7 +69,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -108,6 +109,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     /// 32- to 64-bit float: a plain double operation, unlike the integer conversions to
     /// doubles (which need the double extensions flag).
     FpExt = 8,
@@ -250,6 +252,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -451,6 +456,16 @@ impl Module {
         };
         self.push(block, ret, Op::Call(i, args))
     }
+    #[cfg(test)]
+    pub(crate) fn call_count(&self, name: &str) -> usize {
+        let Some(&id) = self.func_ids.get(name) else {
+            return 0;
+        };
+        self.insts
+            .iter()
+            .filter(|inst| matches!(inst.op, Op::Call(f, _) if f == id))
+            .count()
+    }
     /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
     pub fn phi(&mut self, block: usize, ty: Ty) -> V {
         let i = self.insts.len() as u32;
@@ -552,6 +567,17 @@ impl Module {
         live
     }
 
+    pub(super) fn uses_half(&self) -> bool {
+        let Some(ty) = self.types.iter().position(|ty| *ty == TypeDef::Half) else {
+            return false;
+        };
+        let half = Ty(ty as u32);
+        let reached = self.reached();
+        self.blocks.iter().zip(reached).any(|(block, reached)| {
+            reached && block.body.iter().any(|&i| self.insts[i as usize].ty == half)
+        })
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -584,6 +610,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),

@@ -125,7 +125,8 @@ if (kind <= 1) {
     // Ahead of its draw, a record over the most a dispatch runs is a
     // slot the title has not filled (the title leaves all
     // ones there): empty, and not counted below either.
-    if (ahead && g.x > 65535u) {
+    bool unfilled = ahead && g.x > 65535u;
+    if (unfilled) {
         g = uint3(0, 0, 0);
     }
     // Diagnostics, in the budget buffer's next words: the largest
@@ -133,7 +134,8 @@ if (kind <= 1) {
     uint was;
     budget.InterlockedMax(4, g.x, was);
     budget.InterlockedAdd(8, min(g.x, 1u << 24), was);
-    g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+    // y and z are not the console's (it runs x groups whatever they hold).
+    g = unfilled ? uint3(0, 0, 0) : uint3(min(g.x, 65535u), 1u, 1u);
     cost = g.x * g.y * g.z * 128u;
     groups = g;
 }

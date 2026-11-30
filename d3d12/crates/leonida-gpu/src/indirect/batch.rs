@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, ClampBudget, uav_barrier, wait_for_inputs};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -107,10 +107,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[0] = 0;
                 record[1] = 0;
                 record[2] = 0;
+            } else {
+                // y and z are not the console's: it runs x groups whatever
+                // they hold, and some tables leave 0 there (`crate::indirect`).
+                record[1] = 1u;
+                record[2] = 1u;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         uint empty = jobs.Load(4);
@@ -326,6 +329,7 @@ impl Table {
 /// What the pass waits for before it reads the records ([`record`]).
 pub(super) enum Wait<'a> {
     /// Every earlier shader write: what the pass needs, and what a run records.
+    #[cfg_attr(not(test), allow(dead_code))]
     All,
     /// Timing experiments (`LEONIDA_AB=<s>,LEONIDA_EXP_BATCH_NO_WAIT` and
     /// `..._WAIT_SOURCES`): nothing, or only the unordered access to the buffers the
@@ -335,46 +339,63 @@ pub(super) enum Wait<'a> {
     None,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     For(&'a [&'a ID3D12Resource]),
+    /// Scoped via `LEONIDA_SCOPED_CLAMPS=1` (Enhanced Barriers when available),
+    /// falling back to a global UAV barrier when off.
+    Scoped(&'a [&'a ID3D12Resource; SOURCES]),
 }
 
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
-pub(super) fn record(
+pub(super) fn record<'a>(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
+    budget: impl Into<ClampBudget<'a>>,
     sources: [u64; SOURCES],
     jobs: u64,
-    wait: Wait,
+    wait: Wait<'a>,
 ) {
+    let budget = budget.into();
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    let mut first = Vec::with_capacity(1 + SOURCES);
-    match wait {
-        Wait::All => first.push(uav_barrier()),
-        Wait::None => {}
-        Wait::For(buffers) => first.extend(buffers.iter().map(|b| D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    // SAFETY: a borrowed pointer the barrier never releases.
-                    pResource: unsafe { std::mem::transmute_copy(*b) },
-                }),
-            },
-        })),
-    }
-    first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&first);
+        match wait {
+            Wait::Scoped(buffers) => {
+                wait_for_inputs(l, budget, buffers.iter().copied());
+                l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            Wait::All => {
+                l.ResourceBarrier(&[
+                    uav_barrier(),
+                    transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+            }
+            Wait::None => {
+                l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            Wait::For(buffers) => {
+                let mut first = Vec::with_capacity(1 + SOURCES);
+                first.extend(buffers.iter().map(|b| D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResource: std::mem::transmute_copy(*b),
+                        }),
+                    },
+                }));
+                first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                l.ResourceBarrier(&first);
+            }
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -382,7 +403,7 @@ pub(super) fn record(
         }
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget.gpu);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.

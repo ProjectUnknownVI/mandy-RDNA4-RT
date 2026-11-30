@@ -82,6 +82,14 @@ fn build() -> [u8; 32] {
             "LEONIDA_MESH_OUTPUT_STRICT",
             "LEONIDA_BVH_FENCES",
             "LEONIDA_BVH_BOUNDS",
+            "LEONIDA_HW_BVH",
+            "LEONIDA_HW_BVH_NODES",
+            "LEONIDA_HW_BVH_FINITE",
+            "LEONIDA_HW_BVH_FACING",
+            "LEONIDA_HW_BVH_MISSES",
+            "LEONIDA_HW_BVH_AHEAD",
+            "LEONIDA_HW_BVH_CHECK",
+            "LEONIDA_SAMPLER_STATIC_HALF_BORDER",
             "LEONIDA_THREAD_TICKET",
             "LEONIDA_LDS_FLAGS",
             "LEONIDA_EXCHANGE_SITES",
@@ -97,6 +105,13 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        if leonida_shader::emit::host_hw_bvh_active() {
+            bytes.extend_from_slice(b"hw_bvh_bad_id_hitgate_v2\0");
+        }
+        if std::env::var_os("LEONIDA_HW_BVH_CHECK").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"hw_bvh_check_sample_v1\0");
+        }
+        bytes.extend_from_slice(b"dxil_opt_rdna_v2\0");
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&leonida_shader::emit::shader_opt().to_le_bytes());
         // Leonida: and every `LEONIDA_*` switch the translator itself reads (its build script lists them), so a
@@ -106,6 +121,9 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if leonida_shader::emit::native_f16() {
+        hash.update(b"LEONIDA_NATIVE_F16=1");
+    }
     for value in leonida_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

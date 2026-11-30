@@ -247,6 +247,65 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// Ensures every pipeline index in `which` is stored in the on-disk D3D12
+/// pipeline library (`host-pipelines.bin`) and serializes it so later launches
+/// hit `Load*Pipeline` in <0.1 ms instead of recompiling PSOs live.
+pub fn store_in_library(dir: &Path, which: &[usize], workers: usize) -> (u64, u64, u64) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if which.is_empty() {
+        return (0, 0, 0);
+    }
+    super::library::use_pipeline_cache(dir.to_path_buf());
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut entries = HashMap::new();
+    walk_pipelines(dir, |n, bytes| {
+        if wanted.contains(&n) {
+            entries.insert(n, bytes.to_vec());
+        }
+    });
+    let shaders_path = dir.join(SHADERS);
+    let before_loaded = super::library::LOADED.load(Ordering::Relaxed);
+    let before_made = super::library::MADE.load(Ordering::Relaxed);
+    let next = AtomicUsize::new(0);
+    let threads = workers.clamp(1, 8).min(which.len());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let places = &places;
+            let entries = &entries;
+            let shaders_path = &shaders_path;
+            let next = &next;
+            s.spawn(move || {
+                let Ok(mut file) = std::fs::File::open(shaders_path) else { return };
+                let mut read = |hash: &[u8; 32]| {
+                    let &(_, at, len) = places.get(hash)?;
+                    let mut bytes = vec![0; len as usize];
+                    file.seek(SeekFrom::Start(at)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&n) = which.get(idx) else { break };
+                    let Some(entry) = entries.get(&n) else { continue };
+                    let _ = parse(entry, &mut read)
+                        .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()));
+                }
+            });
+        }
+    });
+    super::library::save(true);
+    let loaded = super::library::LOADED.load(Ordering::Relaxed).saturating_sub(before_loaded);
+    let made = super::library::MADE.load(Ordering::Relaxed).saturating_sub(before_made);
+    let bytes = super::library::SAVED
+        .load(Ordering::Relaxed)
+        .max(super::library::BLOB.load(Ordering::Relaxed));
+    (loaded, made, bytes)
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
